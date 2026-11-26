@@ -47,7 +47,7 @@ export class WalletController {
   @Get('resolve')
   async resolve(@Query('publicKeyHex') publicKeyHex: string) {
     const factoryId = this.config.get<string>('smartWalletFactoryContract');
-    if (!publicKeyHex) {
+    if (!publicKeyHex?.trim()) {
       throw new BadRequestException('publicKeyHex query param is required');
     }
     if (!factoryId) {
