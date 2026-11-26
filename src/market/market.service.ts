@@ -106,6 +106,11 @@ export class MarketService implements OnModuleInit {
     await this.tryCancel(m);
   }
 
+  /**
+   * Schedule or immediately fire settlement/cancellation timers for .
+   * Pre-expiry → schedule  at expiry+lag; in grace period → fire  now;
+   * past grace period → fire  now. Clears any existing timers first.
+   */
   private arm(m: WatchedMarket): void {
     const now = Date.now();
     const expiryMs = m.expiry * 1000;
@@ -123,6 +128,7 @@ export class MarketService implements OnModuleInit {
     }
   }
 
+  /** Schedule a  to fire at grace-period end (plus lag buffer). Replaces any previously scheduled cancel for the same market. */
   private scheduleCancelFallback(m: WatchedMarket): void {
     const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
     const delay = Math.max(0, graceEndMs + LEDGER_LAG_BUFFER_MS - Date.now());
@@ -133,10 +139,16 @@ export class MarketService implements OnModuleInit {
     this.logger.log(`scheduled cancel fallback for ${m.contractId} in ${Math.round(delay / 1000)}s`);
   }
 
+  /** True when the market has reached a final state ( or ) and no further automation should run. */
   private isTerminal(status: WatchedMarket['status']): boolean {
     return status === 'settled' || status === 'cancelled';
   }
 
+  /**
+   * Attempt to settle `m` via Lazer (or Reflector if no Lazer token is configured).
+   * Retries up to `SETTLE_RETRY_ATTEMPTS` times before falling through to `scheduleCancelFallback`.
+   * No-op if the market is already in a terminal state.
+   */
   private async trySettle(m: WatchedMarket): Promise<void> {
     if (this.isTerminal(m.status)) return;
 
@@ -190,6 +202,10 @@ export class MarketService implements OnModuleInit {
     }
   }
 
+  /**
+   * Call the permissionless on-chain `cancel` for `m`. On success persists `cancelled`;
+   * on failure logs and persists `pending` so an admin can retry via `/markets/:id/cancel`.
+   */
   private async tryCancel(m: WatchedMarket): Promise<void> {
     const current = this.repo.getById(m.contractId) ?? m;
     if (this.isTerminal(current.status)) return;
@@ -357,6 +373,7 @@ export class MarketService implements OnModuleInit {
     return false;
   }
 
+  /** Apply `patch` to `m` in both the repo and the in-memory reference, and emit `finalized` on the first transition into a terminal state. */
   private persist(m: WatchedMarket, patch: Partial<WatchedMarket>): void {
     const wasTerminal = this.isTerminal(m.status);
     const updated: WatchedMarket = { ...m, ...patch, updatedAt: Date.now() };
@@ -370,6 +387,7 @@ export class MarketService implements OnModuleInit {
     }
   }
 
+  /** Cancel and remove any pending settle/cancel `setTimeout` handles for `contractId`. */
   private clearTimers(contractId: string): void {
     const s = this.settleTimers.get(contractId);
     if (s) clearTimeout(s);
