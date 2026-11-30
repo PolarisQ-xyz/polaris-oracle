@@ -467,18 +467,21 @@ export class StellarService implements OnModuleInit {
 
   // ---------- reads (simulated, no fee, no signature) ----------
 
+  /** Full normalized on-chain market state —  via RPC with retry; bigints stringified and status enum unwrapped via . */
   async getMarketState(contractId: string): Promise<OnChainMarket> {
     const client = this.marketClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_market(), `get_market(${contractId})`);
     return normalizeMarket(tx.result.unwrap());
   }
 
+  /** YES/NO share balances (stroops) held by  in  —  via RPC with retry; returns raw bigints (not normalized). */
   async getPosition(contractId: string, address: string): Promise<[bigint, bigint]> {
     const client = this.marketClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_position({ addr: address }), `get_position(${contractId})`);
     return tx.result;
   }
 
+  /** Current YES/NO prices (bps, 0–10000) from the market AMM —  via RPC with retry; both legs unwrapped from the contract Result. */
   async getPrice(contractId: string): Promise<{ yesBps: number; noBps: number }> {
     const client = this.marketClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_price(), `get_price(${contractId})`);
@@ -495,18 +498,21 @@ export class StellarService implements OnModuleInit {
 
   // ---------- perpetual reads (simulated, no fee, no signature) ----------
 
+  /** Full normalized on-chain perpetual state —  via RPC with retry; mirrors  but for the perpetual contract spec. */
   async getPerpetualState(contractId: string): Promise<OnChainPerpetual> {
     const client = this.perpetualClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_market(), `get_market/perpetual(${contractId})`);
     return normalizePerpetual(tx.result.unwrap());
   }
 
+  /** YES/NO share balances (stroops) held by  in a perpetual contract —  via RPC with retry; raw bigints, not normalized. */
   async getPerpetualPosition(contractId: string, address: string): Promise<[bigint, bigint]> {
     const client = this.perpetualClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_position({ addr: address }), `get_position/perpetual(${contractId})`);
     return tx.result;
   }
 
+  /** Current YES/NO prices (bps) from a perpetual contract AMM —  via RPC with retry; both legs unwrapped from the contract Result. */
   async getPerpetualPrice(contractId: string): Promise<{ yesBps: number; noBps: number }> {
     const client = this.perpetualClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_price(), `get_price/perpetual(${contractId})`);
@@ -514,6 +520,7 @@ export class StellarService implements OnModuleInit {
     return { yesBps, noBps };
   }
 
+  /** Current effective swap fee (bps) per the perpetual contract volume-scaled fee curve —  via RPC with retry; mirrors  for markets. */
   async getPerpetualFee(contractId: string): Promise<number> {
     const client = this.perpetualClient(contractId);
     const tx = await this.withRpcRetry(() => client.get_fee(), `get_fee/perpetual(${contractId})`);
