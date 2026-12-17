@@ -219,14 +219,14 @@ export class AdminController {
 
     if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
       this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
         'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
+        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
       );
     }
     if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
       this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
         'Deployer hot-wallet XLM balance is below the minimum threshold',
+        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
       );
     }
 
