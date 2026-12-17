@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PerpetualRepository } from './perpetual.repository';
 import { StellarService } from './stellar.service';
 import type { WatchedPerpetual } from './perpetual.types';
@@ -48,7 +48,7 @@ export class PerpetualService {
 
   async triggerTerminate(contractId: string): Promise<void> {
     const p = this.repo.getById(contractId);
-    if (!p) throw new Error(`unknown perpetual ${contractId}`);
+    if (!p) throw new NotFoundException(`unknown perpetual ${contractId}`);
     try {
       const txHash = await this.stellar.terminatePerpetual(contractId);
       this.repo.upsert({ ...p, status: 'terminated', terminateTxHash: txHash, lastError: undefined, updatedAt: Date.now() });

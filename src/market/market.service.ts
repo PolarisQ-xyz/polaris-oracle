@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { StellarService } from './stellar.service';
 import { OracleService } from './oracle.service';
@@ -26,6 +26,9 @@ const RECONCILE_READ_RETRY_DELAY_MS = 750;
  */
 const SETTLE_RETRY_ATTEMPTS = 3;
 const SETTLE_RETRY_DELAY_MS = 75_000;
+const BOOT_ARM_STAGGER_MS = 500;
+const CANCEL_RETRY_DELAY_MS = 60_000;
+
 /**
  * Confirmed live, twice, this session: a timer scheduled to fire exactly at
  * `expiry`/`grace_period_secs` (computed from this process's wall clock)
@@ -145,13 +148,13 @@ export class MarketService implements OnModuleInit {
   /** Admin manual retry — used when auto-settlement failed and an operator wants to force another attempt. */
   async triggerSettle(contractId: string): Promise<void> {
     const m = this.repo.getById(contractId);
-    if (!m) throw new Error(`unknown market ${contractId}`);
+    if (!m) throw new NotFoundException(`unknown market ${contractId}`);
     await this.trySettle(m);
   }
 
   async triggerCancel(contractId: string): Promise<void> {
     const m = this.repo.getById(contractId);
-    if (!m) throw new Error(`unknown market ${contractId}`);
+    if (!m) throw new NotFoundException(`unknown market ${contractId}`);
     await this.tryCancel(m);
   }
 
