@@ -4,11 +4,15 @@ import { MarketRepository } from './market.repository';
 import { MarketEvents } from './market-events';
 import type { AdminActivityRepository } from './admin-activity.repository';
 import type { WatchedMarket } from './market.types';
+import type { MetricsService } from './metrics.service';
 
 function makeActivity(): AdminActivityRepository {
   return { recordSettlementCheck: jest.fn() } as unknown as AdminActivityRepository;
 }
 
+function makeMetrics() {
+  return { register: jest.fn(), inc: jest.fn() } as unknown as MetricsService;
+}
 // This suite is pure orchestration logic — it doesn't need the real
 // StellarService (which pulls in @stellar/stellar-sdk) or OracleService, so
 // both are hand-rolled fakes rather than the real classes. Mirrors the
@@ -63,7 +67,7 @@ describe('MarketService — settlement orchestration', () => {
       isAvailable: true,
       waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('payload'), priceCents: undefined }),
     };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     // watch() arms synchronously via a microtask chain (now >= expiry, < grace end) — flush it.
@@ -87,7 +91,7 @@ describe('MarketService — settlement orchestration', () => {
       settleViaReflector: jest.fn().mockResolvedValue('REFLECTORTX'),
     };
     const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
@@ -114,7 +118,7 @@ describe('MarketService — settlement orchestration', () => {
         getMarketState: jest.fn().mockRejectedValue(new Error('rpc down')),
       };
       const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ gracePeriodSecs: 60 });
       svc.watch(m);
@@ -148,7 +152,7 @@ describe('MarketService — settlement orchestration', () => {
         getMarketState: jest.fn().mockRejectedValue(new Error('rpc down too')),
       };
       const oracle = { isAvailable: true, waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: undefined }) };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ gracePeriodSecs: 60 });
       svc.watch(m);
@@ -187,7 +191,7 @@ describe('MarketService — settlement orchestration', () => {
         isAvailable: true,
         waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: undefined }),
       };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ gracePeriodSecs: 3600 }); // long grace — retries must land well inside it
       svc.watch(m);
@@ -214,7 +218,7 @@ describe('MarketService — settlement orchestration', () => {
       getMarketState: jest.fn().mockResolvedValue({ status: 'ResolvedYes' }),
     };
     const oracle = { isAvailable: true, waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: undefined }) };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = sample({ gracePeriodSecs: 60 });
     svc.watch(m);
@@ -233,7 +237,7 @@ describe('MarketService — settlement orchestration', () => {
       getMarketState: jest.fn().mockResolvedValue({ status: 'Cancelled' }),
     };
     const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = sample({ status: 'pending' });
     repo.upsert(m);
@@ -262,7 +266,7 @@ describe('MarketService — settlement orchestration', () => {
           .mockResolvedValueOnce({ status: 'Cancelled' }),
       };
       const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ status: 'pending' });
       repo.upsert(m);
@@ -291,7 +295,7 @@ describe('MarketService — settlement orchestration', () => {
         getMarketState: jest.fn().mockRejectedValue(new Error('rpc down')),
       };
       const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ status: 'pending' });
       repo.upsert(m);
@@ -318,7 +322,7 @@ describe('MarketService — settlement orchestration', () => {
     const events = new MarketEvents();
     const finalizedHandler = jest.fn();
     events.on('finalized', finalizedHandler);
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
@@ -338,7 +342,7 @@ describe('MarketService — settlement orchestration', () => {
     const repo = makeRepo();
     const stellar = { settle: jest.fn(), cancel: jest.fn() };
     const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = sample({ status: 'settled' });
     repo.upsert(m);
@@ -354,7 +358,7 @@ describe('MarketService — settlement orchestration', () => {
     const repo = makeRepo();
     const stellar = { settle: jest.fn().mockResolvedValue('RETRYTX'), cancel: jest.fn() };
     const oracle = { isAvailable: true, waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: undefined }) };
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = sample({ status: 'pending', lastError: 'previous failure' });
     repo.upsert(m);
@@ -379,7 +383,7 @@ describe('MarketService — settlement orchestration', () => {
       });
       repo.upsert(future);
 
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
       svc.onModuleInit();
 
       // Re-arming a future-expiry market should not immediately settle/cancel it.
@@ -411,7 +415,7 @@ describe('MarketService — settlement orchestration', () => {
         isAvailable: true,
         waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('payload'), priceCents: undefined }),
       };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = svc.watch(sample({ expiry: Math.floor((Date.now() + THIRTY_DAYS_MS) / 1000) }));
       const untilExpiryMs = m.expiry * 1000 - Date.now();
@@ -447,7 +451,7 @@ describe('MarketService — settlement orchestration', () => {
         getMarketState: jest.fn().mockRejectedValue(new Error('rpc down')),
       };
       const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = svc.watch(sample({ gracePeriodSecs: THIRTY_DAYS_MS / 1000 }));
 
@@ -478,7 +482,7 @@ describe('MarketService — settlement orchestration', () => {
         isAvailable: true,
         waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('payload'), priceCents: undefined }),
       };
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = svc.watch(sample({ expiry: Math.floor((Date.now() + THIRTY_DAYS_MS) / 1000) }));
       // Past the first hop, then re-arm as a process restart would.
@@ -530,7 +534,7 @@ describe('MarketService — oracle cross-check', () => {
       waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: 10n }),
     };
     mockHermesFetch({ price: '10000000', expo: -8 });
-    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
@@ -554,7 +558,7 @@ describe('MarketService — oracle cross-check', () => {
         waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: 10n }),
       };
       mockHermesFetch({ price: '20000000', expo: -8 });
-      const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity(), makeMetrics());
 
       const m = sample({ gracePeriodSecs: 60 });
       svc.watch(m);
@@ -590,6 +594,7 @@ describe('MarketService — oracle cross-check', () => {
       makeConfig({ feedCatalog: [] }),
       new MarketEvents(),
       makeActivity(),
+      makeMetrics(),
     );
 
     const m = svc.watch(sample());
@@ -608,7 +613,7 @@ describe('MarketService — oracle cross-check', () => {
       waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: 10n }),
     };
     mockHermesFetch('error');
-    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
@@ -628,7 +633,7 @@ describe('MarketService — oracle cross-check', () => {
     const events = new MarketEvents();
     const finalizedHandler = jest.fn();
     events.on('finalized', finalizedHandler);
-    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
@@ -652,7 +657,7 @@ describe('MarketService — oracle cross-check', () => {
       const events = new MarketEvents();
       const finalizedHandler = jest.fn();
       events.on('finalized', finalizedHandler);
-      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity());
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, events, makeActivity(), makeMetrics());
 
       const m = sample({ gracePeriodSecs: 60 });
       svc.watch(m);
@@ -676,7 +681,7 @@ describe('MarketService — oracle cross-check', () => {
     };
     const fetchSpy = jest.fn();
     global.fetch = fetchSpy as unknown as typeof fetch;
-    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity());
+    const svc = new MarketService(repo, stellar as any, oracle as any, makeConfig(), new MarketEvents(), makeActivity(), makeMetrics());
 
     const m = svc.watch(sample());
     await flushMicrotasks();
