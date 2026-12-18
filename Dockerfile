@@ -46,9 +46,10 @@ RUN npm ci --omit=dev
 # No build toolchain, no curl, no make, no g++.
 FROM node:22-bookworm-slim AS runtime
 
-# libdbus-1-3 is the only runtime dep the Stellar CLI needs.
+# libdbus-1-3 is the only runtime dep the Stellar CLI needs. gosu lets the
+# entrypoint fix ownership of the mounted volume and then drop to `node`.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libdbus-1-3 \
+    libdbus-1-3 gosu \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -70,6 +71,21 @@ ENV NODE_ENV=production
 
 EXPOSE 3001
 VOLUME ["/app/data"]
+
+# Fly volumes are mounted root-owned (and existing volumes keep the ownership
+# from when the image ran as root), so SQLite's WAL/SHM files would fail with
+# EACCES under uid 1000. Start as root, hand /app/data to `node`, then drop
+# privileges via gosu so the app itself still runs as the non-root node user.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'set -e' \
+    'mkdir -p /app/data' \
+    'chown -R node:node /app/data' \
+    'exec gosu node "$@"' \
+    > /usr/local/bin/docker-entrypoint.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 # Run as the non-root node user that node:22-bookworm-slim already ships.
 USER node

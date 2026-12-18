@@ -56,4 +56,48 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
    ```
 4. After deployment, confirm the app is healthy and that admin endpoints require the `ADMIN_API_KEY`.
 
+## Fly Volume Ownership (`/app/data`)
+
+The runtime stage runs as the non-root `node` user (uid 1000) and SQLite opens `./data/markets.db` in WAL mode, which requires write access to the directory for `markets.db-wal` and `markets.db-shm`. Fly volumes are typically root-owned when first mounted, and an existing volume keeps the ownership from when the image previously ran as root.
+
+### Verify ownership
+
+On a fresh or existing Fly machine, check the ownership of the mounted volume:
+
+```bash
+fly ssh console -C 'ls -ld /app/data'
+```
+
+Expected output shows `node` (uid 1000) as the owner, e.g.:
+
+```
+drwxr-xr-x 2 node node 4096 ... /app/data
+```
+
+If the directory is owned by `root`, the app will fail on boot with `SQLITE_CANTOPEN`/`EACCES` (or, for an existing volume, as soon as SQLite creates a new WAL or SHM file).
+
+### Remediate a root-owned volume
+
+If `/app/data` is root-owned, fix ownership once from a Fly machine shell:
+
+```bash
+fly ssh console -C 'chown -R node:node /app/data'
+```
+
+Then restart the machine so the app boots as `node` with a writable data directory:
+
+```bash
+fly machine restart <machine-id>
+```
+
+### Confirm the app can write WAL/SHM files
+
+After remediation, verify the `node` user can create the database and its WAL/SHM sidecar files:
+
+```bash
+fly ssh console -C 'su node -c "touch /app/data/markets.db /app/data/markets.db-wal /app/data/markets.db-shm && ls -l /app/data"'
+```
+
+All three files should be created without permission errors and owned by `node`.
+
 Keep this runbook version‑controlled alongside the repository to ensure new contributors have a single source of truth for deployment configuration.
