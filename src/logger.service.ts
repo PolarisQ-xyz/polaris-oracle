@@ -1,79 +1,87 @@
-import { ConsoleLogger, Injectable, LogLevel } from '@nestjs/common';
+import { Injectable, LoggerService } from '@nestjs/common';
 
-export interface StructuredLog {
-  level: string;
-  context?: string;
-  message: string;
-  ts: string;
+export interface LogFields {
   [key: string]: unknown;
 }
 
-/**
- * In production (`NODE_ENV=production`) emits one JSON object per line so
- * Fly's log drain (and any structured-log aggregator) can filter by field
- * (`contractId`, `feedId`, `event`, `txHash`). In dev falls back to Nest's
- * default ColourLogger so the terminal stays readable.
- *
- * Usage — pass structured fields as the last positional argument:
- *   this.logger.log('settle ok', { event: 'settle_ok', contractId, txHash });
- *
- * The fields spread into the JSON object alongside `level`, `context`,
- * `message`, and `ts`.
- */
 @Injectable()
-export class AppLoggerService extends ConsoleLogger {
-  private readonly isJson: boolean;
+export class AppLoggerService implements LoggerService {
+  private readonly json = process.env.NODE_ENV === 'production';
 
-  constructor() {
-    super();
-    this.isJson = process.env.NODE_ENV === 'production';
-  }
-
-  override log(message: unknown, ...rest: unknown[]): void {
+  log(message: unknown, ...rest: unknown[]): void {
     this.emit('log', message, rest);
   }
 
-  override error(message: unknown, ...rest: unknown[]): void {
-    this.emit('error', message, rest);
-  }
-
-  override warn(message: unknown, ...rest: unknown[]): void {
+  warn(message: unknown, ...rest: unknown[]): void {
     this.emit('warn', message, rest);
   }
 
-  override debug(message: unknown, ...rest: unknown[]): void {
+  error(message: unknown, ...rest: unknown[]): void {
+    this.emit('error', message, rest);
+  }
+
+  debug(message: unknown, ...rest: unknown[]): void {
     this.emit('debug', message, rest);
   }
 
-  override verbose(message: unknown, ...rest: unknown[]): void {
+  verbose(message: unknown, ...rest: unknown[]): void {
     this.emit('verbose', message, rest);
   }
 
-  private emit(level: LogLevel, message: unknown, rest: unknown[]): void {
-    if (!this.isJson) {
-      (super[level] as (...a: unknown[]) => void)(message, ...rest);
+  private emit(level: string, message: unknown, rest: unknown[]): void {
+    const { context, stack, fields } = this.parseRest(rest);
+
+    if (!this.json) {
+      const prefix = context ? `[${context}] ` : '';
+      const text = typeof message === 'string' ? message : JSON.stringify(message);
+      const line = `${prefix}${text}`;
+      if (stack) {
+        console[level === 'log' ? 'log' : level === 'debug' || level === 'verbose' ? 'log' : level](line, stack);
+      } else if (fields) {
+        console[level === 'log' ? 'log' : level === 'debug' || level === 'verbose' ? 'log' : level](line, fields);
+      } else {
+        console[level === 'log' ? 'log' : level === 'debug' || level === 'verbose' ? 'log' : level](line);
+      }
       return;
     }
 
-    const fields: Record<string, unknown> = {};
-    let context: string | undefined;
+    const entry: Record<string, unknown> = {
+      level,
+      message: typeof message === 'string' ? message : message instanceof Error ? message.message : message,
+      timestamp: new Date().toISOString(),
+    };
+    if (context) entry.context = context;
+    if (stack) entry.stack = stack;
+    if (fields) Object.assign(entry, fields);
 
-    for (const r of rest) {
-      if (typeof r === 'string') {
-        context = r;
-      } else if (r && typeof r === 'object' && !Array.isArray(r)) {
-        Object.assign(fields, r);
+    const out = level === 'error' || level === 'warn' ? console.error : console.log;
+    out(JSON.stringify(entry));
+  }
+
+  private parseRest(rest: unknown[]): { context?: string; stack?: string; fields?: LogFields } {
+    let context: string | undefined;
+    let stack: string | undefined;
+    let fields: LogFields | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const value = rest[i];
+      if (typeof value === 'string') {
+        if (i === 0 && this.looksLikeStack(value)) {
+          stack = value;
+        } else {
+          context = value;
+        }
+      } else if (value instanceof Error) {
+        if (!stack && value.stack) stack = value.stack;
+      } else if (value && typeof value === 'object') {
+        fields = value as LogFields;
       }
     }
 
-    const entry: StructuredLog = {
-      level,
-      ts: new Date().toISOString(),
-      context: context ?? this.context,
-      message: String(message),
-      ...fields,
-    };
+    return { context, stack, fields };
+  }
 
-    process.stdout.write(JSON.stringify(entry) + '\n');
+  private looksLikeStack(value: string): boolean {
+    return value.includes('\n    at ');
   }
 }
