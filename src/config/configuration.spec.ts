@@ -56,3 +56,61 @@ describe('parseFeedCatalog', () => {
     expect(warnSpy).toHaveBeenCalled();
   });
 });
+
+describe('assertProductionReady', () => {
+  const baseEnv = {
+    NODE_ENV: 'production',
+    APP_ORIGIN: 'https://app.example.com',
+    JWT_SECRET: 'a-very-long-secret-value-for-tests',
+    CORS_ORIGINS: 'https://app.example.com',
+    EMAIL_PROVIDER: 'smtp',
+    ADMIN_API_KEY: 'admin-key',
+    EMAIL_WALLET_RP_ID: 'app.example.com',
+  };
+
+  const loadConfig = (overrides: Record<string, string | undefined>) => {
+    jest.resetModules();
+    const original = { ...process.env };
+    Object.assign(process.env, baseEnv, overrides);
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { assertProductionReady } = require('./configuration');
+      return assertProductionReady;
+    } finally {
+      process.env = original;
+    }
+  };
+
+  it('passes with a valid production configuration', () => {
+    const assertProductionReady = loadConfig({});
+
+    expect(() => assertProductionReady()).not.toThrow();
+  });
+
+  it('fails when EMAIL_PROVIDER is console in production', () => {
+    const assertProductionReady = loadConfig({ EMAIL_PROVIDER: 'console' });
+
+    expect(() => assertProductionReady()).toThrow(/EMAIL_PROVIDER/);
+  });
+
+  it('allows console email in production when ALLOW_CONSOLE_EMAIL_IN_PRODUCTION=true', () => {
+    const assertProductionReady = loadConfig({
+      EMAIL_PROVIDER: 'console',
+      ALLOW_CONSOLE_EMAIL_IN_PRODUCTION: 'true',
+    });
+
+    expect(() => assertProductionReady()).not.toThrow();
+  });
+
+  it('fails when ADMIN_API_KEY is empty in production', () => {
+    const assertProductionReady = loadConfig({ ADMIN_API_KEY: '' });
+
+    expect(() => assertProductionReady()).toThrow(/ADMIN_API_KEY/);
+  });
+
+  it('fails when EMAIL_WALLET_RP_ID is localhost in production', () => {
+    const assertProductionReady = loadConfig({ EMAIL_WALLET_RP_ID: 'localhost' });
+
+    expect(() => assertProductionReady()).toThrow(/EMAIL_WALLET_RP_ID/);
+  });
+});
