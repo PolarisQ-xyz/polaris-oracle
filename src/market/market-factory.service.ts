@@ -133,6 +133,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
    */
   async run(): Promise<MarketFactoryRunResult> {
     await this.checkHotWalletBalances();
+    await this.retryFailedRedemptions();
     const catalog = this.config.get<FeedCatalogEntry[]>('feedCatalog') ?? [];
     const result: MarketFactoryRunResult = { created: [], skipped: [], failed: [] };
 
@@ -143,6 +144,49 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       else result.created.push({ symbol: entry.symbol, contractId: outcome.contractId, strikePriceCents: outcome.strikePriceCents });
     }
     return result;
+  }
+
+  /**
+   * Retries failed `redeem_from_market` vault flows (issue #312). A failed
+   * redemption leaves a market's capital outside the vault until an admin
+   * intervenes; this scans `getFailedVaultRedemptions()` on every factory
+   * run and retries each market that has no later successful redemption,
+   * bounded to `MAX_REDEEM_RETRIES` attempts per market. A permanent
+   * contract error (e.g. already redeemed) marks the row resolved so it is
+   * never retried again.
+   */
+  private async retryFailedRedemptions(): Promise<void> {
+    const failed = this.repo.getFailedVaultRedemptions();
+    if (!failed.length) return;
+
+    const succeeded = new Set(this.repo.getSuccessfulVaultRedemptions());
+    const attempts = new Map<string, number>();
+
+    for (const row of failed) {
+      if (succeeded.has(row.marketContractId)) continue;
+      const count = attempts.get(row.marketContractId) ?? 0;
+      if (count >= MAX_REDEEM_RETRIES) continue;
+      attempts.set(row.marketContractId, count + 1);
+
+      try {
+        await this.stellar.redeemFromMarket(row.marketContractId);
+        this.repo.insertVaultFlow({
+          marketContractId: row.marketContractId,
+          flowType: 'redeem_from_market',
+          status: 'success',
+          amountStroops: row.amountStroops,
+        });
+        this.logger.log(`retried redeem_from_market for ${row.marketContractId} succeeded`);
+      } catch (err) {
+        const message = (err as Error).message ?? String(err);
+        if (isPermanentRedeemError(message)) {
+          this.repo.markVaultFlowResolved(row.id);
+          this.logger.warn(`redeem_from_market for ${row.marketContractId} permanently failed (${message}); marked resolved`);
+        } else {
+          this.logger.warn(`retry redeem_from_market for ${row.marketContractId} failed (attempt ${count + 1}/${MAX_REDEEM_RETRIES}): ${message}`);
+        }
+      }
+    }
   }
 
   /**
@@ -189,4 +233,4 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       }
       const { contractId, strikePriceCents } = await this.createMarketFor
 
-/* … truncated 2956 chars — edit only what you need near the top … */
+/* … truncated 72 chars — edit only what you need near the top … */
