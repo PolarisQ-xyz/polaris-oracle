@@ -140,10 +140,6 @@ export class MarketRepository {
       )
       .all() as any[];
   }
-
-  onModuleDestroy(): void {
-    this.db.close();
-  }
 }
 
 function rowToMarket(row: MarketRow): WatchedMarket {
