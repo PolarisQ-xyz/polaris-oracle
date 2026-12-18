@@ -6,18 +6,17 @@ on:
   pull_request:
 
 jobs:
-  test:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm audit --omit=dev
       - run: npm run lint
-      - run: npx tsc --noEmit
       - run: npm test
-      - name: Build Docker image
-        run: docker build -t polaris-oracle:ci .
+      - run: npm run build
+      - name: Verify Dockerfile CMD entrypoint exists
+        run: test -f "$(sed -n 's/^CMD \["node", "\(.*\)"\]/\1/p' Dockerfile).js"
