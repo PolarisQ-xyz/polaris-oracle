@@ -140,6 +140,23 @@ export class MarketRepository {
       )
       .all() as any[];
   }
+
+  pruneFactoryRunsOlderThan(cutoffMs: number): number {
+    const result = this.db
+      .prepare(
+        `DELETE FROM factory_runs
+         WHERE at < ?
+           AND id NOT IN (
+             SELECT id FROM (
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY feed_id ORDER BY at DESC, id DESC) AS rn
+               FROM factory_runs
+               WHERE outcome = 'created'
+             ) WHERE rn = 1
+           )`,
+      )
+      .run(cutoffMs);
+    return result.changes;
+  }
 }
 
 function rowToMarket(row: MarketRow): WatchedMarket {
