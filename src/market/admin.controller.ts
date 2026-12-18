@@ -202,16 +202,54 @@ export class AdminController {
   }
 
   /**
-   * Passkey-wallet coverage here means "seen since this dashboard shipped,"
-   * not exhaustive — there's no registry, on-chain or off, of every passkey
-   * wallet ever deployed (see `wallet.controller.ts`'s `deploy` handler,
-   * which never persists anything). Email wallets ARE exhaustive, since
-   * every one is created through and recorded by this backend.
+   * Network health snapshot for the admin dashboard: which network the
+   * backend is pointed at, the oracle hot-wallet's XLM balance (the wallet
+   * that funds every oracle submission's fee), and the deployer account's
+   * balance. Warns when either is below the configured minimum so a draining
+   * hot wallet is visible before submissions start failing.
    */
-  @Get('wallets')
-  wallets() {
-    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
-    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the emai
+  @Get('network')
+  async network() {
+    const network = this.config.get<string>('network') ?? 'testnet';
+    const oraclePublicKey = this.config.get<string>('oraclePublicKey');
+    const deployerPublicKey = this.config.get<string>('deployerPublicKey');
+    const minBalanceStroops = BigInt(
+      this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS.toString(),
+    );
 
-/* … truncated 4199 chars — edit only what you need near the top … */
+    const oracleBalanceStroops = oraclePublicKey
+      ? await this.stellar.accountBalance(oraclePublicKey)
+      : null;
+    const deployerBalanceStroops = deployerPublicKey
+      ? await this.stellar.accountBalance(deployerPublicKey)
+      : null;
+
+    if (oraclePublicKey && oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
+      this.logger.warn(
+        'Oracle hot-wallet XLM balance is below the minimum threshold — oracle submissions may start failing',
+        { oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
+      );
+    }
+    if (deployerPublicKey && deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
+      this.logger.warn(
+        'Deployer account XLM balance is below the minimum threshold — market creation may start failing',
+        { deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
+      );
+    }
+
+    return {
+      network,
+      oraclePublicKey: oraclePublicKey ?? null,
+      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
+      deployerPublicKey: deployerPublicKey ?? null,
+      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
+      minBalanceStroops: minBalanceStroops.toString(),
+    };
+  }
+}
+
+function parseLimit(limit?: string): number {
+  const parsed = limit ? Number.parseInt(limit, 10) : NaN;
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_LIST_LIMIT;
+  return Math.min(parsed, 200);
+}
