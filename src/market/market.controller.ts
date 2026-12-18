@@ -210,135 +210,79 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async runFactory() {
-    const result = await this.factory.run();
-    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
+  @HttpCode(202)
+  async runFactory(@Body() body: { createNow?: boolean }) {
+    const result = await this.factory.runOnce({ createNow: body?.createNow });
     return result;
   }
 
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    return this.factory.pause();
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    return this.factory.resume();
-  }
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   */
   @Post('pending/retry')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
+  @HttpCode(202)
   async retryPending() {
-    const pending = this.markets.list().filter((m) => m.status === 'pending');
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
+    const pending = this.markets.listPending();
+    const queued = pending.map((m) => m.contractId);
+    const jobId = `retry-${Date.now()}`;
 
-    for (const m of pending) {
-      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
-      try {
-        if (action === 'cancel') {
-          await this.markets.triggerCancel(m.contractId);
-        } else {
-          await this.markets.triggerSettle(m.contractId);
+    // Run retries serially in the background so the HTTP request returns
+    // promptly regardless of how many pending markets exist. Serial execution
+    // preserves the account lock semantics of the settle/cancel paths.
+    void (async () => {
+      for (const market of pending) {
+        try {
+          if (market.status === 'settling') {
+            await this.markets.triggerSettle(market.contractId);
+          } else {
+            await this.markets.triggerCancel(market.contractId);
+          }
+        } catch (err) {
+          // Errors are recorded on the market (lastError) by the service;
+          // swallow here so one failure doesn't abort the remaining retries.
         }
-        results.push({ contractId: m.contractId, action, outcome: 'ok' });
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
       }
-    }
+    })();
 
-    return { processed: results.length, results };
+    return { jobId, queued };
+  }
+
+  @Post(':id/settle')
+  @UseGuards(AdminGuard)
+  async settle(@Param('id') id: string) {
+    this.validateId(id);
+    const result = await this.markets.triggerSettle(id);
+    this.activity.recordAdminAction({
+      action: 'settle',
+      targetContractId: id,
+      result: 'ok',
+    });
+    return result;
+  }
+
+  @Post(':id/cancel')
+  @UseGuards(AdminGuard)
+  async cancel(@Param('id') id: string) {
+    this.validateId(id);
+    const result = await this.markets.triggerCancel(id);
+    this.activity.recordAdminAction({
+      action: 'cancel',
+      targetContractId: id,
+      result: 'ok',
+    });
+    return result;
   }
 
   @Post('watch')
   @UseGuards(AdminGuard)
   async watch(@Body() dto: WatchMarketDto) {
-    const state = await this.stellar.getMarketState(dto.contractId);
-    const watched = this.markets.watch({
-      contractId: dto.contractId,
-      strikePriceCents: state.strikePrice,
-      expiry: Number(state.expiry),
-      gracePeriodSecs: Number(state.gracePeriod),
-      feedId: state.feedId,
-    });
-    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return watched;
-  }
-
-  @Post(':id/settle')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async settle(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerSettle(id);
-    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  @Post(':id/cancel')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async cancel(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerCancel(id);
-    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  // ── #179: factory pause / resume ──────────────────────────────────────────
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    this.factory.pause();
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    this.factory.resume();
-    return { paused: false };
-  }
-
-  // ── #180: bulk pending retry ───────────────────────────────────────────────
-
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; outcome: string; error?: string }[] = [];
-    const now = Date.now();
-    for (const m of pending) {
-      try {
-        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-        if (pastGrace) {
-          await this.markets.triggerCancel(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'cancel' });
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'settle' });
-        }
-      } catch (err) {
-        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
-      }
+    if (!isValidStellarAddress(dto.contractId)) {
+      throw new BadRequestException('contractId must be a valid Stellar contract address');
     }
-    return { processed: results.length, results };
+    const watched = this.markets.watch(dto);
+    this.activity.recordAdminAction({
+      action: 'watch',
+      targetContractId: dto.contractId,
+      result: 'ok',
+    });
+    return watched;
   }
 }
