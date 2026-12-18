@@ -14,14 +14,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG STELLAR_CLI_VERSION=27.1.0
+# Pinned SHA-256 checksums for the stellar-cli release tarballs, per arch.
+ARG STELLAR_CLI_SHA256_AMD64=REPLACE_WITH_AMD64_SHA256
+ARG STELLAR_CLI_SHA256_ARM64=REPLACE_WITH_ARM64_SHA256
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
-      amd64) TARGET=x86_64-unknown-linux-gnu ;; \
-      arm64) TARGET=aarch64-unknown-linux-gnu ;; \
+      amd64) TARGET=x86_64-unknown-linux-gnu; SHA="$STELLAR_CLI_SHA256_AMD64" ;; \
+      arm64) TARGET=aarch64-unknown-linux-gnu; SHA="$STELLAR_CLI_SHA256_ARM64" ;; \
       *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;; \
     esac && \
     curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-${TARGET}.tar.gz" \
       -o /tmp/stellar-cli.tar.gz && \
+    echo "${SHA}  /tmp/stellar-cli.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/stellar-cli.tar.gz -C /usr/local/bin stellar && \
     rm /tmp/stellar-cli.tar.gz && \
     stellar --version
