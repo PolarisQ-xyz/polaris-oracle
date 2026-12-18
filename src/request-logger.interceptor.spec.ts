@@ -2,13 +2,13 @@ import { ExecutionContext, CallHandler } from '@nestjs/common';
 import { of } from 'rxjs';
 import { RequestLoggerInterceptor } from './request-logger.interceptor';
 
-function makeContext(headers: Record<string, string> = {}): ExecutionContext {
+function makeContext(headers: Record<string, string> = {}, ip = '127.0.0.1'): ExecutionContext {
   return {
     switchToHttp: () => ({
       getRequest: () => ({
         method: 'GET',
         url: '/test',
-        ip: '127.0.0.1',
+        ip,
         headers,
         route: { path: '/test' },
       }),
@@ -87,12 +87,18 @@ describe('RequestLoggerInterceptor', () => {
     });
   });
 
-  it('reads client IP from x-forwarded-for when present', (done) => {
-    const ctx = makeContext({ 'x-forwarded-for': '203.0.113.42, 10.0.0.1' });
+  it('logs req.ip rather than the spoofable leftmost x-forwarded-for value', (done) => {
+    // With trust proxy = 1, Express sets req.ip to the proxy-added address.
+    const ctx = makeContext(
+      { 'x-forwarded-for': '1.2.3.4, 203.0.113.42' },
+      '203.0.113.42',
+    );
     interceptor.intercept(ctx, makeHandler()).subscribe({
       complete: () => {
         const entry = JSON.parse(logLines[0]);
         expect(entry.ip).toBe('203.0.113.42');
+        expect(entry.ip).not.toBe('1.2.3.4');
+        expect(entry.xff).toBe('1.2.3.4, 203.0.113.42');
         done();
       },
     });
