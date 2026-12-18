@@ -1,11 +1,11 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { Request, Response, NextFunction } from 'express';
 import { AppModule } from './app.module';
 import { AppLoggerService } from './logger.service';
-import { resolveCorsOrigins } from './cors-origins';
 import { RequestLoggerInterceptor } from './request-logger.interceptor';
 
 async function bootstrap() {
@@ -15,6 +15,8 @@ async function bootstrap() {
   );
   app.useGlobalInterceptors(new RequestLoggerInterceptor());
 
+  const config = app.get(ConfigService);
+
   // Behind Fly.io's edge proxy, Express reports the proxy's own address as
   // req.ip unless told how many trusted hops sit in front of the app. That
   // breaks WalletDeployRateLimiter (keyed on req.ip): every request looks
@@ -22,10 +24,10 @@ async function bootstrap() {
   // global instead of per-client. Trust exactly one hop by default (Fly's
   // proxy) — never `true`, which would trust an arbitrary client-supplied
   // X-Forwarded-For and let a request pick its own rate-limit bucket.
-  const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 1);
+  const trustProxyHops = config.get<number>('trustProxyHops')!;
   app.getHttpAdapter().getInstance().set('trust proxy', trustProxyHops);
 
-  const origins = resolveCorsOrigins(process.env.CORS_ORIGINS);
+  const origins = config.get<string[]>('corsOrigins')!;
   if (origins.length === 0) {
     // eslint-disable-next-line no-console
     console.warn(
@@ -63,7 +65,7 @@ async function bootstrap() {
     next();
   });
 
-  const port = Number(process.env.PORT ?? 3000);
+  const port = config.get<number>('port')!;
   // Fly.io's proxy reaches machines over private IPv6 — an IPv4-only bind
   // ('0.0.0.0' or omitted) is unreachable despite the process reporting
   // "started". Bind the wildcard IPv6 address instead.
