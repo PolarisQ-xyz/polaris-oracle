@@ -1,5 +1,6 @@
-import { Controller, Get, Logger, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Logger, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { StrKey } from '@stellar/stellar-sdk';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
 import { MarketFactoryService } from './market-factory.service';
@@ -146,10 +147,20 @@ export class AdminController {
   }
 
   /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
-  @Get('treasury/retry-redeem')
-  async retryRedeem(@Query('marketContractId') marketContractId: string) {
+  @Post('treasury/retry-redeem')
+  async retryRedeem(@Body() body: { marketContractId?: string }) {
+    const marketContractId = body?.marketContractId;
+    if (!marketContractId || !StrKey.isValidContract(marketContractId)) {
+      throw new BadRequestException('marketContractId must be a valid contract StrKey');
+    }
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: 'VAULT_CONTRACT not configured',
+      });
       return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
     }
     try {
@@ -162,6 +173,12 @@ export class AdminController {
         direction: 'in',
         status: 'ok',
       });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'ok',
+        detail: txHash,
+      });
       return { ok: true as const, txHash };
     } catch (err) {
       const message = (err as Error).message;
@@ -173,6 +190,12 @@ export class AdminController {
         direction: 'in',
         status: 'failed',
         error: message,
+      });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: message,
       });
       return { ok: false as const, error: message };
     }
@@ -189,101 +212,6 @@ export class AdminController {
   wallets() {
     const passkeyAddresses = this.activity.getDistinctWalletAddresses();
     const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the email (j***@example.com) to minimise exposure in dashboard
-      // screenshots and browser dev-tools. Full emails remain in the DB for ops.
-      email: maskEmail(w.email),
-      address: w.address,
-      createdAt: w.created_at,
-      // Deliberately not returning encrypted_private_key/public_key_hex —
-      // this endpoint is for the dashboard's own display, not a credential
-      // export, even though it's already AdminGuard-gated.
-    }));
-    return { passkeyAddressesSeen: passkeyAddresses, emailWallets };
-  }
+      // Mask the emai
 
-  /**
-   * Returns live Stellar network health merged with deployed contract addresses,
-   * WASM hashes, and oracle/deployer public keys — aggregated from StellarService
-   * and ConfigService so the dashboard has a single endpoint for infrastructure status.
-   */
-  @Get('network')
-  async network() {
-    const minBalanceStroops =
-      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
-
-    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
-      this.stellar.getNetworkHealth(),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
-    ]);
-
-    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
-      );
-    }
-    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Deployer hot-wallet XLM balance is below the minimum threshold',
-      );
-    }
-
-    return {
-      ...health,
-      oracleStatus: this.oracle.status,
-      oraclePublicKey: this.stellar.oraclePublicKey,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: this.stellar.deployerPublicKey,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      contracts: {
-        vaultContract: this.config.get<string>('vaultContract'),
-        lazerContract: this.config.get<string>('lazerContract'),
-        reflectorContract: this.config.get<string>('reflectorContract'),
-        nativeXlmSac: this.config.get<string>('nativeXlmSac'),
-        smartWalletFactoryContract: this.config.get<string>('smartWalletFactoryContract'),
-      },
-      wasmHashes: {
-        market: this.config.get<string>('marketWasmHash'),
-        perpetual: this.config.get<string>('perpetualWasmHash'),
-        smartWallet: this.config.get<string>('smartWalletWasmHash'),
-      },
-    };
-  }
-
-  /**
-   * This will render empty in any environment without a real
-   * `PYTH_LAZER_TOKEN` configured — `OracleService.isAvailable` is `false`,
-   * so `trySettle` always takes the cancel-fallback branch and never
-   * reaches the cross-check that populates this table at all. That's
-   * expected, not a bug in this endpoint; the frontend's empty state should
-   * say so rather than imply something's broken.
-   */
-  @Get('settlement-checks')
-  settlementChecks(@Query('limit') limit?: string) {
-    return { checks: this.activity.getRecentSettlementChecks(parseLimit(limit)) };
-  }
-
-  @Get('factory')
-  factory(@Query('limit') limit?: string) {
-    return {
-      recentRuns: this.markets.getRecentFactoryRuns(parseLimit(limit)),
-      lastSuccessPerFeed: this.markets.getLastSuccessPerFeed(),
-    };
-  }
-}
-
-function parseLimit(raw: string | undefined): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
-
-function maskEmail(email: string): string {
-  const at = email.indexOf('@');
-  if (at <= 0) return '***';
-  const local = email.slice(0, at);
-  const domain = email.slice(at);
-  const visible = local.slice(0, 1);
-  return `${visible}***${domain}`;
-}
+/* … truncated 4199 chars — edit only what you need near the top … */
