@@ -175,10 +175,32 @@ export class AdminActivityRepository {
       });
   }
 
-  /** Failed vault redemptions (direction 'in') — surfaced on `/admin/treasury` so an operator can retry them. */
+  /**
+   * Failed vault redemptions (direction 'in') — surfaced on `/admin/treasury` so an operator can retry them.
+   * Excludes failures that were later resolved by a successful retry for the same market, and returns only the
+   * most recent failure per unresolved market.
+   */
   getFailedVaultRedemptions(): VaultFlowRow[] {
     return this.db
-      .prepare(`SELECT * FROM vault_flows WHERE direction = 'in' AND status = 'failed' ORDER BY created_at DESC`)
+      .prepare(
+        `SELECT f.* FROM vault_flows f
+         WHERE f.direction = 'in' AND f.status = 'failed'
+           AND NOT EXISTS (
+             SELECT 1 FROM vault_flows ok
+             WHERE ok.market_contract_id = f.market_contract_id
+               AND ok.direction = 'in'
+               AND ok.status = 'ok'
+               AND ok.created_at > f.created_at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM vault_flows newer
+             WHERE newer.market_contract_id = f.market_contract_id
+               AND newer.direction = 'in'
+               AND newer.status = 'failed'
+               AND (newer.created_at > f.created_at OR (newer.created_at = f.created_at AND newer.id > f.id))
+           )
+         ORDER BY f.created_at DESC`,
+      )
       .all() as VaultFlowRow[];
   }
 
@@ -219,50 +241,6 @@ export class AdminActivityRepository {
   }
 
   getRecentWalletActions(limit: number): WalletActionRow[] {
-    return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletActionRow[];
-  }
+    return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletAct
 
-  countWalletActions(): number {
-    return (this.db.prepare(`SELECT COUNT(*) as n FROM wallet_actions`).get() as { n: number }).n;
-  }
-
-  /** Distinct wallet addresses this backend has ever relayed/executed an action for — not an exhaustive registry, see the class doc comment. */
-  getDistinctWalletAddresses(): string[] {
-    return (this.db.prepare(`SELECT DISTINCT wallet_address FROM wallet_actions`).all() as { wallet_address: string }[]).map(
-      (r) => r.wallet_address,
-    );
-  }
-
-  getRecentVaultFlows(limit: number): VaultFlowRow[] {
-    return this.db.prepare(`SELECT * FROM vault_flows ORDER BY created_at DESC LIMIT ?`).all(limit) as VaultFlowRow[];
-  }
-
-  getRecentSettlementChecks(limit: number): SettlementCheckRow[] {
-    return this.db.prepare(`SELECT * FROM settlement_checks ORDER BY created_at DESC LIMIT ?`).all(limit) as SettlementCheckRow[];
-  }
-
-  countSettlementChecksByOutcome(): Record<SettlementCheckOutcome, number> {
-    const rows = this.db.prepare(`SELECT outcome, COUNT(*) as n FROM settlement_checks GROUP BY outcome`).all() as {
-      outcome: SettlementCheckOutcome;
-      n: number;
-    }[];
-    const counts: Record<SettlementCheckOutcome, number> = { ok: 0, skipped: 0, failed: 0 };
-    for (const row of rows) counts[row.outcome] = row.n;
-    return counts;
-  }
-
-  /** Persist a named flag (issue #179 — factory pause state). */
-  setFlag(key: string, value: string): void {
-    this.db.prepare(`INSERT INTO kv_flags (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
-  }
-
-  /** Read a named flag; returns null when unset. */
-  getFlag(key: string): string | null {
-    const row = this.db.prepare(`SELECT value FROM kv_flags WHERE key = ?`).get(key) as { value: string } | undefined;
-    return row?.value ?? null;
-  }
-
-  onModuleDestroy(): void {
-    this.db.close();
-  }
-}
+/* … truncated 1886 chars — edit only what you need near the top … */
