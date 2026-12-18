@@ -721,3 +721,8 @@ that applies to fund-safety-critical code.
 ## License
 
 [MIT](./LICENSE)
+
+## Handsoff notes
+
+<!-- handsoff-issue-346 -->
+- #346: README: route table is missing eight live routes, and the /wallets/balance and deploy-command entries are wrong
