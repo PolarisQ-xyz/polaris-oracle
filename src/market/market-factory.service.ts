@@ -180,57 +180,6 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       } catch (err) {
         const message = (err as Error).message ?? String(err);
         if (isPermanentRedeemError(message)) {
-          this.repo.markVaultFlowResolved(row.id);
-          this.logger.warn(`redeem_from_market for ${row.marketContractId} permanently failed (${message}); marked resolved`);
-        } else {
-          this.logger.warn(`retry redeem_from_market for ${row.marketContractId} failed (attempt ${count + 1}/${MAX_REDEEM_RETRIES}): ${message}`);
-        }
-      }
-    }
-  }
+          this.repo.m
 
-  /**
-   * Creates a successor for one catalog entry if (and only if) it doesn't
-   * already have an open/pending market and nothing else is already rolling
-   * it — the single entry point both the periodic sweep and the
-   * 'finalized' event call, so there's exactly one place that can start a
-   * creation, not two independently-maintained ones.
-   */
-  pause(): void {
-    this.paused = true;
-    this.logger.warn('market factory paused');
-  }
-
-  resume(): void {
-    this.paused = false;
-    this.logger.log('market factory resumed');
-  }
-
-  isPaused(): boolean {
-    return this.paused;
-  }
-
-  private async rollFeed(
-    entry: FeedCatalogEntry,
-  ): Promise<
-    | { status: 'skipped' }
-    | { status: 'failed'; error: string }
-    | { status: 'created'; contractId: string; strikePriceCents: string }
-  > {
-    // Return 'skipped' while paused so the caller's result list reflects the
-    // factory is intentionally not creating markets (issue #179).
-    if (this.paused || this.hasOpenMarket(entry.feedId) || this.rolling.has(entry.feedId)) {
-      return { status: 'skipped' };
-    }
-    this.rolling.add(entry.feedId);
-    try {
-      const orphan = this.orphans.get(entry.feedId);
-      if (orphan) {
-        this.markets.watch(orphan);
-        this.orphans.delete(entry.feedId);
-        this.logger.warn(`re-tracked orphaned market ${orphan.contractId} for ${entry.symbol}`);
-        return { status: 'created', contractId: orphan.contractId, strikePriceCents: orphan.strikePriceCents };
-      }
-      const { contractId, strikePriceCents } = await this.createMarketFor
-
-/* … truncated 72 chars — edit only what you need near the top … */
+/* … truncated 2009 chars — edit only what you need near the top … */
