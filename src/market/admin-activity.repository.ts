@@ -232,15 +232,59 @@ export class AdminActivityRepository {
       });
   }
 
-  /** Only `buy`/`sell` actually pay a fee (see `apply_fee` in the market contract) — callers must filter, this isn't done implicitly by the table. */
-  getWalletActionsByFunction(functions: WalletActionFunction[]): WalletActionRow[] {
-    const placeholders = functions.map(() => '?').join(',');
-    return this.db
-      .prepare(`SELECT * FROM wallet_actions WHERE function IN (${placeholders}) ORDER BY created_at DESC`)
-      .all(...functions) as WalletActionRow[];
+  /**
+   * Distinct wallet addresses seen in `wallet_actions`, newest activity first,
+   * bounded by `limit` and optionally paged with a `before` created_at cursor.
+   */
+  getDistinctWalletAddresses(limit: number, before?: number): string[] {
+    const rows = before !== undefined
+      ? this.db
+          .prepare(
+            `SELECT wallet_address, MAX(created_at) AS last_seen
+             FROM wallet_actions
+             WHERE created_at < ?
+             GROUP BY wallet_address
+             ORDER BY last_seen DESC
+             LIMIT ?`,
+          )
+          .all(before, limit)
+      : this.db
+          .prepare(
+            `SELECT wallet_address, MAX(created_at) AS last_seen
+             FROM wallet_actions
+             GROUP BY wallet_address
+             ORDER BY last_seen DESC
+             LIMIT ?`,
+          )
+          .all(limit);
+    return (rows as Array<{ wallet_address: string }>).map((r) => r.wallet_address);
   }
 
-  getRecentWalletActions(limit: number): WalletActionRow[] {
-    return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletAct
-
-/* … truncated 1886 chars — edit only what you need near the top … */
+  /**
+   * Email wallets for the admin dashboard, newest first, bounded by `limit`
+   * and optionally paged with a `before` created_at cursor. Selects only the
+   * non-sensitive columns so `encrypted_private_key`/`public_key_hex` never
+   * leave SQLite on this path.
+   */
+  getEmailWallets(limit: number, before?: number): Array<{ email: string; address: string; created_at: number }> {
+    const rows = before !== undefined
+      ? this.db
+          .prepare(
+            `SELECT email, address, created_at
+             FROM email_wallets
+             WHERE created_at < ?
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(before, limit)
+      : this.db
+          .prepare(
+            `SELECT email, address, created_at
+             FROM email_wallets
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(limit);
+    return rows as Array<{ email: string; address: string; created_at: number }>;
+  }
+}

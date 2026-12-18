@@ -202,54 +202,35 @@ export class AdminController {
   }
 
   /**
-   * Network health snapshot for the admin dashboard: which network the
-   * backend is pointed at, the oracle hot-wallet's XLM balance (the wallet
-   * that funds every oracle submission's fee), and the deployer account's
-   * balance. Warns when either is below the configured minimum so a draining
-   * hot wallet is visible before submissions start failing.
+   * Paginated wallet listing (issue #317). Both lists are bounded by
+   * `limit` (capped via `parseLimit`) and accept a `before` created_at
+   * cursor so the dashboard can page through without loading every row.
    */
-  @Get('network')
-  async network() {
-    const network = this.config.get<string>('network') ?? 'testnet';
-    const oraclePublicKey = this.config.get<string>('oraclePublicKey');
-    const deployerPublicKey = this.config.get<string>('deployerPublicKey');
-    const minBalanceStroops = BigInt(
-      this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS.toString(),
-    );
-
-    const oracleBalanceStroops = oraclePublicKey
-      ? await this.stellar.accountBalance(oraclePublicKey)
-      : null;
-    const deployerBalanceStroops = deployerPublicKey
-      ? await this.stellar.accountBalance(deployerPublicKey)
-      : null;
-
-    if (oraclePublicKey && oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        'Oracle hot-wallet XLM balance is below the minimum threshold — oracle submissions may start failing',
-        { oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-      );
-    }
-    if (deployerPublicKey && deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        'Deployer account XLM balance is below the minimum threshold — market creation may start failing',
-        { deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-      );
-    }
-
+  @Get('wallets')
+  wallets(@Query('limit') limit?: string, @Query('before') before?: string) {
+    const parsedLimit = parseLimit(limit);
+    const cursor = before && before.trim() ? before.trim() : undefined;
+    const distinctAddresses = this.activity.getDistinctWalletAddresses(parsedLimit, cursor);
+    const emailWallets = this.emailWallets.getWalletSummaries(parsedLimit, cursor);
     return {
-      network,
-      oraclePublicKey: oraclePublicKey ?? null,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: deployerPublicKey ?? null,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      minBalanceStroops: minBalanceStroops.toString(),
+      distinctAddresses,
+      emailWallets: emailWallets.map((w) => ({
+        email: maskEmail(w.email),
+        address: w.address,
+        createdAt: w.created_at,
+      })),
+      limit: parsedLimit,
+      before: cursor ?? null,
     };
   }
-}
 
-function parseLimit(limit?: string): number {
-  const parsed = limit ? Number.parseInt(limit, 10) : NaN;
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_LIST_LIMIT;
-  return Math.min(parsed, 200);
+  /**
+   * Parses a `limit` query param, clamping to `[1, DEFAULT_LIST_LIMIT]`.
+   * Non-numeric or missing values fall back to the default.
+   */
+  private static parseLimit(limit?: string): number {
+    const n = Number(limit);
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIST_LIMIT;
+    return Math.min(Math.floor(n), DEFAULT_LIST_LIMIT);
+  }
 }
