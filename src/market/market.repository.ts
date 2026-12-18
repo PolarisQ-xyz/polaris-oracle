@@ -63,7 +63,7 @@ export class MarketRepository {
     return rows.map(rowToMarket);
   }
 
-  list(opts: { status?: string[]; limit?: number; before?: string }): WatchedMarket[] {
+  list(opts: { status?: string[]; limit?: number; before?: number }): WatchedMarket[] {
     const { status, limit = 50, before } = opts;
     const cap = Math.min(limit, 500);
     const conditions: string[] = [];
@@ -73,7 +73,7 @@ export class MarketRepository {
       conditions.push(`status IN (${status.map(() => '?').join(',')})`);
       params.push(...status);
     }
-    if (before) {
+    if (before !== undefined) {
       conditions.push(`created_at < ?`);
       params.push(before);
     }
