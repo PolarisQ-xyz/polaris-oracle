@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import * as p256 from '@noble/curves/p256';
-import { EmailAuthService, EmailAuthError } from './email-auth.service';
+import { EmailAuthService, EmailAuthError, canonicalizeEmail } from './email-auth.service';
 import { EmailAuthRepository } from './email-auth.repository';
 import { encryptAtRest } from './email-crypto';
 import { generateP256Keypair } from './email-wallet-signer';
@@ -95,5 +95,29 @@ describe('EmailAuthService.exportPrivateKey', () => {
     const { privateKey } = await service.exportPrivateKey(EMAIL);
     const derived = Buffer.from(p256.getPublicKey(privateKey, false)).toString('hex');
     expect(derived).toBe(publicKeyHex);
+  });
+});
+
+/**
+ * Table-driven tests for `canonicalizeEmail` (issue #353).
+ */
+describe('canonicalizeEmail', () => {
+  const cases: Array<[string, string, string]> = [
+    ['uppercase and whitespace', '  User@Example.COM  ', 'user@example.com'],
+    ['strips +tag', 'user+tag@example.com', 'user@example.com'],
+    ['strips dots for gmail.com', 'first.last@gmail.com', 'firstlast@gmail.com'],
+    ['strips dots for googlemail.com', 'first.last@googlemail.com', 'firstlast@googlemail.com'],
+    ['preserves dots on non-gmail domains', 'first.last@example.com', 'first.last@example.com'],
+    ['missing @ returns trimmed lowercase', '  NoAtSign  ', 'noatsign'],
+    ['multiple @ uses lastIndexOf', 'a@b@example.com', 'a@b@example.com'],
+    ['+ in domain is preserved', 'user@ex+ample.com', 'user@ex+ample.com'],
+  ];
+
+  it.each(cases)('%s', (_label, input, expected) => {
+    expect(canonicalizeEmail(input)).toBe(expected);
+  });
+
+  it('preserves dots on non-gmail domains', () => {
+    expect(canonicalizeEmail('a.b.c@example.com')).toBe('a.b.c@example.com');
   });
 });
