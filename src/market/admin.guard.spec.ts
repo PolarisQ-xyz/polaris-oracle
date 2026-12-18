@@ -1,43 +1,132 @@
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext, HttpException, HttpStatus, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 
-function makeContext(headers: Record<string, string>): ExecutionContext {
-  return {
-    switchToHttp: () => ({
-      getRequest: () => ({ headers }),
-    }),
-  } as unknown as ExecutionContext;
-}
-
-function makeConfig(adminApiKey: string | undefined) {
-  return { get: () => adminApiKey } as unknown as ConfigService;
-}
-
 describe('AdminGuard', () => {
-  it('rejects every call when ADMIN_API_KEY is unset (fails closed), with 401 semantics', () => {
-    const guard = new AdminGuard(makeConfig(undefined));
-    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'anything' }))).toThrow(UnauthorizedException);
-    expect(() => guard.canActivate(makeContext({}))).toThrow(UnauthorizedException);
+  const ADMIN_KEY = 'super-secret-admin-key';
+  const LOCKOUT_MS = 15 * 60 * 1000;
+
+  function makeContext(ip: string, headers: Record<string, string | undefined> = {}): ExecutionContext {
+    const request = { ip, headers, socket: { remoteAddress: ip } };
+    return {
+      switchToHttp: () => ({ getRequest: () => request }),
+    } as unknown as ExecutionContext;
+  }
+
+  function makeGuard(adminApiKey: string | undefined = ADMIN_KEY): AdminGuard {
+    const config = { get: () => adminApiKey } as unknown as ConfigService;
+    return new AdminGuard(config);
+  }
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
-  it('rejects a missing header with 401, not 403', () => {
-    const guard = new AdminGuard(makeConfig('secret'));
-    expect(() => guard.canActivate(makeContext({}))).toThrow(UnauthorizedException);
+  it('rejects when ADMIN_API_KEY is unset', () => {
+    const guard = makeGuard(undefined);
+    expect(() => guard.canActivate(makeContext('1.1.1.1', { 'x-admin-key': ADMIN_KEY }))).toThrow(
+      UnauthorizedException,
+    );
+  });
+
+  it('rejects when the x-admin-key header is missing', () => {
+    const guard = makeGuard();
+    expect(() => guard.canActivate(makeContext('1.1.1.1'))).toThrow(UnauthorizedException);
   });
 
   it('rejects a wrong key', () => {
-    const guard = new AdminGuard(makeConfig('secret'));
-    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'wrong' }))).toThrow(UnauthorizedException);
+    const guard = makeGuard();
+    expect(() => guard.canActivate(makeContext('1.1.1.1', { 'x-admin-key': 'wrong' }))).toThrow(
+      UnauthorizedException,
+    );
   });
 
-  it('rejects a key of different length without throwing a non-Nest error', () => {
-    const guard = new AdminGuard(makeConfig('secret'));
-    expect(() => guard.canActivate(makeContext({ 'x-admin-key': 'sec' }))).toThrow(UnauthorizedException);
+  it('rejects a key of a different length', () => {
+    const guard = makeGuard();
+    expect(() => guard.canActivate(makeContext('1.1.1.1', { 'x-admin-key': 'short' }))).toThrow(
+      UnauthorizedException,
+    );
   });
 
   it('accepts the correct key', () => {
-    const guard = new AdminGuard(makeConfig('secret'));
-    expect(guard.canActivate(makeContext({ 'x-admin-key': 'secret' }))).toBe(true);
+    const guard = makeGuard();
+    expect(guard.canActivate(makeContext('1.1.1.1', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
+  });
+
+  it('locks the IP and returns 429 on the 5th failed attempt', () => {
+    const guard = makeGuard();
+    const ctx = () => makeContext('2.2.2.2', { 'x-admin-key': 'wrong' });
+    for (let i = 0; i < 4; i += 1) {
+      expect(() => guard.canActivate(ctx())).toThrow(UnauthorizedException);
+    }
+    expect(() => guard.canActivate(ctx())).toThrow(UnauthorizedException);
+    try {
+      guard.canActivate(ctx());
+      fail('expected lockout');
+    } catch (err) {
+      expect(err).toBeInstanceOf(HttpException);
+      expect((err as HttpException).getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
+    }
+  });
+
+  it('returns 429 for a locked IP even with the correct key', () => {
+    const guard = makeGuard();
+    for (let i = 0; i < 5; i += 1) {
+      expect(() => guard.canActivate(makeContext('3.3.3.3', { 'x-admin-key': 'wrong' }))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    try {
+      guard.canActivate(makeContext('3.3.3.3', { 'x-admin-key': ADMIN_KEY }));
+      fail('expected lockout');
+    } catch (err) {
+      expect(err).toBeInstanceOf(HttpException);
+      expect((err as HttpException).getStatus()).toBe(HttpStatus.TOO_MANY_REQUESTS);
+    }
+  });
+
+  it('expires the lockout after LOCKOUT_MS', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2024-01-01T00:00:00Z'));
+    const guard = makeGuard();
+    for (let i = 0; i < 5; i += 1) {
+      expect(() => guard.canActivate(makeContext('4.4.4.4', { 'x-admin-key': 'wrong' }))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    expect(() => guard.canActivate(makeContext('4.4.4.4', { 'x-admin-key': ADMIN_KEY }))).toThrow(
+      HttpException,
+    );
+    jest.advanceTimersByTime(LOCKOUT_MS + 1);
+    expect(guard.canActivate(makeContext('4.4.4.4', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
+  });
+
+  it('clears the failure counter after a successful authentication', () => {
+    const guard = makeGuard();
+    for (let i = 0; i < 4; i += 1) {
+      expect(() => guard.canActivate(makeContext('5.5.5.5', { 'x-admin-key': 'wrong' }))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    expect(guard.canActivate(makeContext('5.5.5.5', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
+    for (let i = 0; i < 4; i += 1) {
+      expect(() => guard.canActivate(makeContext('5.5.5.5', { 'x-admin-key': 'wrong' }))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    expect(guard.canActivate(makeContext('5.5.5.5', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
+  });
+
+  it('tracks different IPs independently', () => {
+    const guard = makeGuard();
+    for (let i = 0; i < 5; i += 1) {
+      expect(() => guard.canActivate(makeContext('6.6.6.6', { 'x-admin-key': 'wrong' }))).toThrow(
+        UnauthorizedException,
+      );
+    }
+    expect(() => guard.canActivate(makeContext('6.6.6.6', { 'x-admin-key': ADMIN_KEY }))).toThrow(
+      HttpException,
+    );
+    expect(guard.canActivate(makeContext('7.7.7.7', { 'x-admin-key': ADMIN_KEY }))).toBe(true);
   });
 });
