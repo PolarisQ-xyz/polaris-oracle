@@ -222,47 +222,77 @@ export class AdminActivityRepository {
     return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletActionRow[];
   }
 
-  countWalletActions(): number {
-    return (this.db.prepare(`SELECT COUNT(*) as n FROM wallet_actions`).get() as { n: number }).n;
-  }
-
-  /** Distinct wallet addresses this backend has ever relayed/executed an action for — not an exhaustive registry, see the class doc comment. */
-  getDistinctWalletAddresses(): string[] {
-    return (this.db.prepare(`SELECT DISTINCT wallet_address FROM wallet_actions`).all() as { wallet_address: string }[]).map(
-      (r) => r.wallet_address,
-    );
-  }
-
   getRecentVaultFlows(limit: number): VaultFlowRow[] {
     return this.db.prepare(`SELECT * FROM vault_flows ORDER BY created_at DESC LIMIT ?`).all(limit) as VaultFlowRow[];
   }
 
   getRecentSettlementChecks(limit: number): SettlementCheckRow[] {
-    return this.db.prepare(`SELECT * FROM settlement_checks ORDER BY created_at DESC LIMIT ?`).all(limit) as SettlementCheckRow[];
+    return this.db
+      .prepare(`SELECT * FROM settlement_checks ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as SettlementCheckRow[];
   }
 
-  countSettlementChecksByOutcome(): Record<SettlementCheckOutcome, number> {
-    const rows = this.db.prepare(`SELECT outcome, COUNT(*) as n FROM settlement_checks GROUP BY outcome`).all() as {
-      outcome: SettlementCheckOutcome;
-      n: number;
-    }[];
-    const counts: Record<SettlementCheckOutcome, number> = { ok: 0, skipped: 0, failed: 0 };
-    for (const row of rows) counts[row.outcome] = row.n;
-    return counts;
+  recordSettlementAttempt(attempt: {
+    marketContractId: string;
+    path: string;
+    attempt: number;
+    outcome: string;
+    error?: string;
+    txHash?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO settlement_attempts (market_contract_id, path, attempt, outcome, error, tx_hash, created_at)
+         VALUES (@marketContractId, @path, @attempt, @outcome, @error, @txHash, @createdAt)`,
+      )
+      .run({
+        ...attempt,
+        error: attempt.error ?? null,
+        txHash: attempt.txHash ?? null,
+        createdAt: Date.now(),
+      });
   }
 
-  /** Persist a named flag (issue #179 — factory pause state). */
-  setFlag(key: string, value: string): void {
-    this.db.prepare(`INSERT INTO kv_flags (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
+  getRecentSettlementAttempts(limit: number): SettlementAttemptRow[] {
+    return this.db
+      .prepare(`SELECT * FROM settlement_attempts ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as SettlementAttemptRow[];
   }
 
-  /** Read a named flag; returns null when unset. */
+  recordAdminAction(action: {
+    action: string;
+    targetContractId?: string;
+    paramsJson?: string;
+    result?: string;
+    ip?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO admin_actions (action, target_contract_id, params_json, result, ip, created_at)
+         VALUES (@action, @targetContractId, @paramsJson, @result, @ip, @createdAt)`,
+      )
+      .run({
+        action: action.action,
+        targetContractId: action.targetContractId ?? null,
+        paramsJson: action.paramsJson ?? null,
+        result: action.result ?? null,
+        ip: action.ip ?? null,
+        createdAt: Date.now(),
+      });
+  }
+
+  getRecentAdminActions(limit: number): AdminActionRow[] {
+    return this.db.prepare(`SELECT * FROM admin_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as AdminActionRow[];
+  }
+
   getFlag(key: string): string | null {
     const row = this.db.prepare(`SELECT value FROM kv_flags WHERE key = ?`).get(key) as { value: string } | undefined;
     return row?.value ?? null;
   }
 
-  onModuleDestroy(): void {
-    this.db.close();
+  setFlag(key: string, value: string): void {
+    this.db
+      .prepare(`INSERT INTO kv_flags (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(key, value);
   }
 }
