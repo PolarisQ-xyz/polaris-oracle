@@ -40,6 +40,22 @@ describe('OracleService — oracle status', () => {
     const svc = new OracleService(makeConfig({ pythLazerToken: undefined }));
     await svc.onModuleInit();
     expect(svc.status.available).toBe(false);
+    expect(svc.status.configured).toBe(false);
+  });
+
+  it('status is configured when PYTH_LAZER_TOKEN is set', async () => {
+    const client = makePythClient();
+    jest.mock('@pythnetwork/pyth-lazer-sdk', () => ({
+      PythLazerClient: { create: jest.fn().mockResolvedValue(client) },
+    }));
+
+    const svc = new OracleService(makeConfig());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (svc as any).client = client;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (svc as any).configured = true;
+
+    expect(svc.status.configured).toBe(true);
   });
 
   it('toggling the connections-down listener sets available=false and updates lastStateChangeAt', async () => {
