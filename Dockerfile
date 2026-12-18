@@ -64,7 +64,7 @@ COPY --from=builder /app/wasm ./wasm
 # cross-site fetches from the frontend.
 ENV NODE_ENV=production
 
-EXPOSE 3000
+EXPOSE 3001
 VOLUME ["/app/data"]
 
 # Run as the non-root node user that node:22-bookworm-slim already ships.

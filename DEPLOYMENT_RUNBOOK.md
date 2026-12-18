@@ -45,6 +45,8 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `FAUCET_MAX_PER_HOUR` | `3` |
 | `FAUCET_AMOUNT_STROOPS` | `5000000000` (500 XLM) |
 
+> **Note:** `PORT` is no longer a required secret. `fly.toml` sets `PORT = '3001'` in `[env]` to match `internal_port = 3001`, and the Dockerfile exposes the same port, so the image and Fly proxy stay in sync without an out-of-band secret.
+
 ## Deployment Steps
 1. Populate a `.env` file (or Fly secrets) with **all required secrets** above.
 2. Verify secret presence with `fly secrets list`.
