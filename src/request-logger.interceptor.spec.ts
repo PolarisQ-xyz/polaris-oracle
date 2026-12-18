@@ -1,5 +1,5 @@
-import { ExecutionContext, CallHandler } from '@nestjs/common';
-import { of } from 'rxjs';
+import { ExecutionContext, CallHandler, BadRequestException, NotFoundException } from '@nestjs/common';
+import { of, throwError } from 'rxjs';
 import { RequestLoggerInterceptor } from './request-logger.interceptor';
 
 function makeContext(headers: Record<string, string> = {}, ip = '127.0.0.1'): ExecutionContext {
@@ -19,6 +19,10 @@ function makeContext(headers: Record<string, string> = {}, ip = '127.0.0.1'): Ex
 
 function makeHandler(): CallHandler {
   return { handle: () => of({}) };
+}
+
+function makeErrorHandler(err: unknown): CallHandler {
+  return { handle: () => throwError(() => err) };
 }
 
 describe('RequestLoggerInterceptor', () => {
@@ -118,6 +122,42 @@ describe('RequestLoggerInterceptor', () => {
         expect(entry.ip).toBe('203.0.113.42');
         expect(entry.ip).not.toBe('1.2.3.4');
         expect(entry.xff).toBe('1.2.3.4, 203.0.113.42');
+        done();
+      },
+    });
+  });
+
+  it('logs status 400 when a BadRequestException is thrown', (done) => {
+    const ctx = makeContext();
+    interceptor.intercept(ctx, makeErrorHandler(new BadRequestException('bad'))).subscribe({
+      error: () => {
+        const entry = JSON.parse(logLines[0]);
+        expect(entry.status).toBe(400);
+        expect(entry.level).toBe('error');
+        done();
+      },
+    });
+  });
+
+  it('logs status 404 when a NotFoundException is thrown', (done) => {
+    const ctx = makeContext();
+    interceptor.intercept(ctx, makeErrorHandler(new NotFoundException('missing'))).subscribe({
+      error: () => {
+        const entry = JSON.parse(logLines[0]);
+        expect(entry.status).toBe(404);
+        expect(entry.level).toBe('error');
+        done();
+      },
+    });
+  });
+
+  it('logs status 500 when a plain Error is thrown', (done) => {
+    const ctx = makeContext();
+    interceptor.intercept(ctx, makeErrorHandler(new Error('boom'))).subscribe({
+      error: () => {
+        const entry = JSON.parse(logLines[0]);
+        expect(entry.status).toBe(500);
+        expect(entry.level).toBe('error');
         done();
       },
     });

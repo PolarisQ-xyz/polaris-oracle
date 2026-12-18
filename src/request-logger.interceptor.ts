@@ -1,6 +1,7 @@
 import {
   CallHandler,
   ExecutionContext,
+  HttpException,
   Injectable,
   NestInterceptor,
 } from '@nestjs/common';
@@ -66,7 +67,7 @@ export class RequestLoggerInterceptor implements NestInterceptor {
         error: (err: unknown) => {
           const durationMs = Date.now() - start;
           const route = (req.route as { path?: string } | undefined)?.path ?? url;
-          const status = res.statusCode || 500;
+          const status = err instanceof HttpException ? err.getStatus() : 500;
           if (process.env.NODE_ENV === 'production') {
             process.stdout.write(
               JSON.stringify({ level: 'error', ts: new Date().toISOString(), method, route, status, durationMs, ip, xff, headers, error: String(err) }) + '\n',
