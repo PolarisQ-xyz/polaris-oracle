@@ -90,6 +90,38 @@ describe('AdminActivityRepository', () => {
       expect(rows).toHaveLength(2);
       expect(rows[0]).toMatchObject({ market_contract_id: 'CM2', amount_stroops: '2000000000' });
     });
+
+    it('getFailedVaultRedemptions excludes failures later retried successfully', () => {
+      const db = openDatabase(':memory:');
+      const repo = new AdminActivityRepository(db);
+      db.prepare(
+        `INSERT INTO vault_flows (vault_contract_id, amount_stroops, market_contract_id, tx_hash, direction, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?)`,
+      ).run('CVAULT', '100', 'CM1', 'T1', 'failed', '2024-01-01T00:00:00Z');
+      db.prepare(
+        `INSERT INTO vault_flows (vault_contract_id, amount_stroops, market_contract_id, tx_hash, direction, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?)`,
+      ).run('CVAULT', '100', 'CM1', 'T2', 'ok', '2024-01-02T00:00:00Z');
+
+      expect(repo.getFailedVaultRedemptions(10)).toHaveLength(0);
+    });
+
+    it('getFailedVaultRedemptions returns only the latest failure per unresolved market', () => {
+      const db = openDatabase(':memory:');
+      const repo = new AdminActivityRepository(db);
+      db.prepare(
+        `INSERT INTO vault_flows (vault_contract_id, amount_stroops, market_contract_id, tx_hash, direction, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?)`,
+      ).run('CVAULT', '100', 'CM1', 'T1', 'failed', '2024-01-01T00:00:00Z');
+      db.prepare(
+        `INSERT INTO vault_flows (vault_contract_id, amount_stroops, market_contract_id, tx_hash, direction, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?)`,
+      ).run('CVAULT', '100', 'CM1', 'T2', 'failed', '2024-01-02T00:00:00Z');
+
+      const rows = repo.getFailedVaultRedemptions(10);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ tx_hash: 'T2' });
+    });
   });
 
   describe('settlement_checks', () => {
