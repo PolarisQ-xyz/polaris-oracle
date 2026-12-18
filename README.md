@@ -721,3 +721,8 @@ that applies to fund-safety-critical code.
 ## License
 
 [MIT](./LICENSE)
+
+## Handsoff notes
+
+<!-- handsoff-issue-336 -->
+- #336: dockerfile-entrypoint.spec.ts runs `npm run build` from inside the unit test suite
