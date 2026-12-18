@@ -8,13 +8,13 @@
 - Check the alert description for any suggested severity or immediate actions.
 
 ## 2. Check System Health
-- **API endpoints**: Run `curl https://polaris-oracle-api.fly.dev/health` (or the appropriate health endpoint) to ensure the service is reachable.
+- **API endpoints**: Run `curl -fsS https://polaris-oracle-api.fly.dev/markets` (or `curl -fsS https://polaris-oracle-api.fly.dev/metrics`) to ensure the service is reachable. A dedicated `/health` route is tracked in #37.
 - **Database**: Verify the SQLite WAL file is not locked and recent migrations have applied (`ls -l data/*.db`).
 - **External services**: Confirm connectivity to Stellar RPC, Pyth Lazer, and Reflector Network via their status pages.
 
 ## 3. Review Recent Logs
 ```sh
-docker logs $(docker ps -q --filter "ancestor=polaris-oracle") --tail 100
+fly logs -a polaris-oracle-api
 ```
 - Look for error stacks related to the alerted component.
 - Note timestamps and any repeated patterns.
@@ -30,9 +30,9 @@ docker logs $(docker ps -q --filter "ancestor=polaris-oracle") --tail 100
 | Issue Type | Immediate Action |
 |------------|------------------|
 | Settlement failure | Manually trigger settlement via `POST /markets/:id/settle` after confirming price availability. |
-| Oracle outage | Switch to fallback `settle_via_reflector` by ensuring `PYTH_LAZER_TOKEN` is unset or expired; no code change required. |
-| Database lock | Restart the container (`flyctl apps restart polaris-oracle`). |
-| Unexpected crash | Restart the service (`flyctl apps restart polaris-oracle`) and monitor for repeat alerts. |
+| Oracle outage | Switch to fallback `settle_via_reflector`: unset the `PYTH_LAZER_TOKEN` secret (`fly secrets unset PYTH_LAZER_TOKEN -a polaris-oracle-api`), then restart the app (`fly machine restart -a polaris-oracle-api`) so the change takes effect. |
+| Database lock | Restart the app (`fly machine restart -a polaris-oracle-api`). |
+| Unexpected crash | Restart the app (`fly machine restart -a polaris-oracle-api`) and monitor for repeat alerts. |
 
 ## 6. Post‑Incident
 - Add a comment to the alert in the monitoring system with:
@@ -43,7 +43,7 @@ docker logs $(docker ps -q --filter "ancestor=polaris-oracle") --tail 100
 - Update this runbook if new steps are required.
 
 ## 7. Escalation
-- If the issue persists after mitigation, page the secondary on‑call (see `oncall.md` in the ops repo) and open a high‑priority GitHub issue tagging `@maintainer`.
+- If the issue persists after mitigation, page the secondary on‑call via the team's on‑call paging channel and open a high‑priority GitHub issue assigned to the repository maintainers.
 
 ---
 *This document is intentionally short to aid rapid response. It should be kept up‑to‑date as the system evolves.*
