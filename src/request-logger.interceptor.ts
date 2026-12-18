@@ -13,7 +13,10 @@ import type { Request, Response } from 'express';
  * duration and client IP (`req.ip`, which respects the configured trust-proxy
  * hop count). The raw `X-Forwarded-For` chain is logged separately as `xff`
  * for forensics but is never used to derive `ip`. Request bodies are never
- * logged. The `x-admin-key` header and `Cookie` header are always redacted.
+ * logged. Only an explicit allowlist of request headers is logged; all other
+ * headers (including credentials such as `x-admin-key`, `cookie`,
+ * `authorization`, `proxy-authorization`, `x-api-key`, `x-session`, etc.) are
+ * dropped.
  *
  * Written as a NestJS interceptor rather than middleware so it has access to
  * the route pattern (`req.route.path`) the way controllers see it, not just
@@ -22,6 +25,15 @@ import type { Request, Response } from 'express';
  */
 @Injectable()
 export class RequestLoggerInterceptor implements NestInterceptor {
+  private static readonly ALLOWED_HEADERS = new Set([
+    'user-agent',
+    'content-type',
+    'content-length',
+    'origin',
+    'referer',
+    'x-request-id',
+  ]);
+
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const req = context.switchToHttp().getRequest<Request>();
     const res = context.switchToHttp().getResponse<Response>();
@@ -32,7 +44,7 @@ export class RequestLoggerInterceptor implements NestInterceptor {
     const ip = this.clientIp(req);
     const xff = this.rawForwardedFor(req);
 
-    // Redact sensitive headers before logging.
+    // Only allowlisted headers are logged; everything else is dropped.
     const headers = this.safeHeaders(req);
 
     return next.handle().pipe(
@@ -84,14 +96,15 @@ export class RequestLoggerInterceptor implements NestInterceptor {
     return undefined;
   }
 
-  /** Returns a copy of the headers object with sensitive values redacted. */
+  /** Returns a copy of the headers object containing only allowlisted headers. */
   private safeHeaders(req: Request): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {
       const lower = key.toLowerCase();
-      if (lower === 'x-admin-key' || lower === 'cookie' || lower === 'authorization') {
-        out[key] = '[redacted]';
-      } else if (typeof value === 'string') {
+      if (!RequestLoggerInterceptor.ALLOWED_HEADERS.has(lower)) {
+        continue;
+      }
+      if (typeof value === 'string') {
         out[key] = value;
       }
     }

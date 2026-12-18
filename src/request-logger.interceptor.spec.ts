@@ -67,7 +67,7 @@ describe('RequestLoggerInterceptor', () => {
         const raw = logLines.join('\n');
         expect(raw).not.toContain('supersecret');
         const entry = JSON.parse(logLines[0]);
-        expect(entry.headers['x-admin-key']).toBe('[redacted]');
+        expect(entry.headers['x-admin-key']).toBeUndefined();
         expect(entry.headers['content-type']).toBe('application/json');
         done();
       },
@@ -81,7 +81,26 @@ describe('RequestLoggerInterceptor', () => {
         const raw = logLines.join('\n');
         expect(raw).not.toContain('abc123');
         const entry = JSON.parse(logLines[0]);
-        expect(entry.headers['cookie']).toBe('[redacted]');
+        expect(entry.headers['cookie']).toBeUndefined();
+        done();
+      },
+    });
+  });
+
+  it('drops arbitrary non-allowlisted headers such as x-secret-token', (done) => {
+    const ctx = makeContext({
+      'x-secret-token': 'topsecretvalue',
+      'user-agent': 'jest-agent',
+      'x-request-id': 'req-123',
+    });
+    interceptor.intercept(ctx, makeHandler()).subscribe({
+      complete: () => {
+        const raw = logLines.join('\n');
+        expect(raw).not.toContain('topsecretvalue');
+        const entry = JSON.parse(logLines[0]);
+        expect(entry.headers['x-secret-token']).toBeUndefined();
+        expect(entry.headers['user-agent']).toBe('jest-agent');
+        expect(entry.headers['x-request-id']).toBe('req-123');
         done();
       },
     });
