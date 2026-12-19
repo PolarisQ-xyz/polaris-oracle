@@ -155,6 +155,9 @@ header.
 | `POST` | `/markets/factory/run` | admin | Trigger a factory sweep on demand |
 | `POST` | `/markets/:id/settle` | admin | Settle against a live Lazer price |
 | `POST` | `/markets/:id/cancel` | admin | Cancel (liveness backstop) |
+| `POST` | `/markets/pending/retry` | admin | Retry every pending market — returns `{ processed: number, results: Array<{ contractId: string, outcome: 'cancel' \| 'settle', error?: string }> }` |
+| `POST` | `/markets/factory/pause` | admin | Pause automated market creation (recorded in the admin audit log) |
+| `POST` | `/markets/factory/resume` | admin | Resume automated market creation (recorded in the admin audit log) |
 
 ### Perpetuals
 
