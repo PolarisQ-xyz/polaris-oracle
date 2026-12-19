@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { StellarService } from './stellar.service';
 import {
   BASE_FEE,
@@ -79,7 +79,10 @@ export class AuthRelayService {
    */
   private readonly accountLock: AsyncLock;
 
-  constructor(private readonly stellar: StellarService) {
+  constructor(
+    private readonly stellar: StellarService,
+    private readonly config: { get<T = unknown>(key: string): T | undefined },
+  ) {
     this.server = stellar.server;
     this.networkPassphrase = stellar.networkPassphrase;
   }
@@ -129,7 +132,10 @@ export class AuthRelayService {
 
     const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: await this.inclusionFee(),
+      // Simulation results don't depend on the inclusion fee, so skip the
+      // extra `getFeeStats` round-trip here; `submit()` applies the dynamic
+      // inclusion fee to the transaction that is actually sent.
+      fee: BASE_FEE,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(op)
@@ -209,7 +215,7 @@ export class AuthRelayService {
 
     const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
     let tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
+      fee: await this.inclusionFee(),
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(op)
@@ -223,18 +229,58 @@ export class AuthRelayService {
     tx = rpc.assembleTransaction(tx, sim).build();
     this.stellar.signAsSponsor(tx);
 
+    const sendRes = await this.sendWithRetry(tx);
+
+    const finalRes = await this.pollTransaction(sendRes.hash);
+    if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+      throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
+    }
+
+    return { txHash: sendRes.hash, walletAddress };
+  }
+
+  /**
+   * Sends an already-signed transaction, handling every `sendTransaction`
+   * status explicitly:
+   * - `PENDING`: accepted into the queue, proceed to polling.
+   * - `DUPLICATE`: already known to the network, poll the existing hash.
+   * - `TRY_AGAIN_LATER`: the transaction was *not* queued (congestion), so
+   *   retry a bounded number of times with backoff and then fail with a 503
+   *   rather than polling for 60s for a transaction that was never accepted.
+   * - `ERROR`: rejected outright, fail fast with a 400.
+   * - anything else: fail fast.
+   */
+  private async sendWithRetry(
+    tx: Parameters<rpc.Server['sendTransaction']>[0],
+    maxAttempts = 3,
+    baseDelayMs = 500,
+  ): Promise<rpc.Api.SendTransactionResponse> {
+    let lastRes: rpc.Api.SendTransactionResponse | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const sendRes = await this.server.sendTransaction(tx);
-      if (sendRes.status === 'ERROR') {
-        throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult)}`);
+      switch (sendRes.status) {
+        case 'PENDING':
+        case 'DUPLICATE':
+          return sendRes;
+        case 'TRY_AGAIN_LATER':
+          lastRes = sendRes;
+          if (attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** attempt));
+          }
+          break;
+        case 'ERROR':
+          throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult)}`);
+        default:
+          throw new BadRequestException(
+            `submit failed with unexpected status: ${String((sendRes as { status?: unknown }).status)}`,
+          );
       }
-
-      const finalRes = await this.pollTransaction(sendRes.hash);
-      if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-        throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
-      }
-
-      return { txHash: sendRes.hash, walletAddress };
-    });
+    }
+    throw new ServiceUnavailableException(
+      `submit failed: RPC returned TRY_AGAIN_LATER after ${maxAttempts} attempts (${JSON.stringify(
+        (lastRes as { errorResult?: unknown } | undefined)?.errorResult,
+      )})`,
+    );
   }
 
   /**

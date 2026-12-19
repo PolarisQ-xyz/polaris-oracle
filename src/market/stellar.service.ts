@@ -540,7 +540,7 @@ export class StellarService implements OnModuleInit {
       const client = this.buildClient<PerpetualContractMethods>(perpetualSpec, contractId, this.deployerKeypair);
       const tx = await this.withRpcRetry(() => client.terminate({ admin: this.deployerKeypair.publicKey() }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -564,7 +564,7 @@ export class StellarService implements OnModuleInit {
       const timestamp = BigInt(Math.floor(Date.now() / 1000));
       const tx = await this.withRpcRetry(() => client.set_price({ price, timestamp }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -574,26 +574,31 @@ export class StellarService implements OnModuleInit {
       const client = this.perpetualClient(contractId);
       const tx = await this.withRpcRetry(() => client.record_price_checkpoint({ payload }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
   // ---------- oracle-authorized writes ----------
   //
-  // settle/cancel/settleViaReflector/vaultWithdraw/deployWallet/initializeFactory
-  // all sign with this process's own keypair against its single source
-  // account. Each one is wrapped in `accountLock.run` (see account-lock.ts)
-  // because `signAndSend` internally fetches the account's current sequence
-  // number before submitting — two of these running concurrently (e.g. an
-  // admin-triggered settle while a scheduled retry is also submitting) would
-  // otherwise race to read the same sequence number and one submit fails
-  // with `tx_bad_seq`.
+  // Every write that signs with this process's own keypair against its
+  // single source account is wrapped in `accountLock.run` (see
+  // account-lock.ts): settle, settleViaReflector, cancel, vaultWithdraw,
+  // vaultRedeemFromMarket, deployWallet, initializeFactory,
+  // recordPriceCheckpoint and refreshMockRedstonePrice. (`terminatePerpetual`
+  // signs with `deployerKeypair` instead and is wrapped in
+  // `deployerAccountLock.run`.) `signAndSend` internally fetches the
+  // account's current sequence number before submitting — two of these
+  // running concurrently (e.g. an admin-triggered settle while a scheduled
+  // retry is also submitting) would otherwise race to read the same
+  // sequence number and one submit fails with `tx_bad_seq`.
 
   async settle(contractId: string, payload: Buffer): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.settle({ payload }), `settle(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.settle({ payload }), `settle(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   /**
@@ -609,17 +614,21 @@ export class StellarService implements OnModuleInit {
    * other settle failure (falls through to the cancel fallback).
    */
   async settleViaReflector(contractId: string): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.settle_via_reflector(), `settle_via_reflector(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.settle_via_reflector(), `settle_via_reflector(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   async cancel(contractId: string): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.cancel(), `cancel(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.cancel(), `cancel(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   /**
@@ -663,7 +672,7 @@ export class StellarService implements OnModuleInit {
       );
       const sent = await tx.signAndSend();
       sent.result.unwrap();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -749,22 +758,24 @@ export class StellarService implements OnModuleInit {
       );
       const sent = await tx.signAndSend();
       sent.result.unwrap();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
   /** Moves a finalized market's remaining payout back into the vault's shared custody — the counterpart `MarketFactoryService` never called after seeding a market via `vaultWithdraw`, leaving payouts stuck outside the vault indefinitely. */
   async vaultRedeemFromMarket(vaultContractId: string, marketContractId: string): Promise<string> {
-    const client = this.vaultClient(vaultContractId);
-    const tx = await this.withRpcRetry(() =>
-      client.redeem_from_market({
-        admin: this.oraclePublicKey,
-        market: marketContractId,
-      }),
-    );
-    const sent = await tx.signAndSend();
-    sent.result.unwrap();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.vaultClient(vaultContractId);
+      const tx = await this.withRpcRetry(() =>
+        client.redeem_from_market({
+          admin: this.oraclePublicKey,
+          market: marketContractId,
+        }),
+      );
+      const sent = await tx.signAndSend();
+      sent.result.unwrap();
+      return this.txHashOf(sent);
+    });
   }
 
   // ---------- market deployment (Stellar CLI) ----------
