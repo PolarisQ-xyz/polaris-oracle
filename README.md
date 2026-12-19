@@ -190,6 +190,15 @@ header.
 | `POST` | `/auth/email/trade` | session cookie | Sign + submit a trade with the custodial wallet |
 | `POST` | `/auth/email/logout` | session cookie | End the session |
 
+**Lockout behaviour.** Five wrong guesses against a login code lock that
+email out until the code's TTL expires. Resending a code during an active
+lockout does *not* reset the attempt counter — the lockout still holds
+until the original code expires. Once the TTL has passed, requesting a new
+code starts a fresh attempt counter, and that new code can be verified
+normally. The lockout is therefore time-bounded, not permanent: a user who
+mistypes five times regains access after the TTL, and an attacker can't
+lock a victim's email out indefinitely.
+
 ### Prices & admin
 
 | Method | Path | Auth | Description |

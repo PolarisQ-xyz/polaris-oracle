@@ -295,6 +295,14 @@ export class StellarService implements OnModuleInit {
   /** Serializes sequence-number-sensitive submits per signing account — see account-lock.ts's doc comment. */
   private readonly accountLock: AsyncLock;
   private readonly deployerAccountLock: AsyncLock;
+  /**
+   * Cache of `contract.Client` instances built via `Client.from` (which
+   * fetches the contract's spec over RPC). Keyed by `contractId`; the value
+   * is the in-flight or resolved promise so concurrent callers share one
+   * fetch. A rejected promise is evicted so a transient failure can be
+   * retried on the next call.
+   */
+  private readonly contractClients = new Map<string, Promise<StellarContract.Client>>();
 
   constructor(private readonly config: ConfigService) {
     const secret = this.config.get<string>('oracleSecretKey');
@@ -427,6 +435,33 @@ export class StellarService implements OnModuleInit {
 
   private vaultClient(contractId: string) {
     return this.buildClient<VaultContractMethods>(vaultSpec, contractId);
+  }
+
+  /**
+   * Returns a `contract.Client` for `contractId`, building it via
+   * `StellarContract.Client.from` at most once per process. Used for
+   * contracts with no locally-vendored spec (SAC, Reflector), where
+   * `Client.from` fetches the spec over RPC — caching avoids paying that
+   * round trip on every request.
+   */
+  private getContractClient(contractId: string): Promise<StellarContract.Client> {
+    const cached = this.contractClients.get(contractId);
+    if (cached) return cached;
+    const pending = StellarContract.Client.from({
+      contractId,
+      networkPassphrase: this.networkPassphrase,
+      rpcUrl: this.rpcUrl,
+      allowHttp: this.rpcUrl.startsWith('http://'),
+      publicKey: this.keypair.publicKey(),
+    }).catch((err) => {
+      // Evict so a transient failure doesn't poison the cache forever.
+      if (this.contractClients.get(contractId) === pending) {
+        this.contractClients.delete(contractId);
+      }
+      throw err;
+    });
+    this.contractClients.set(contractId, pending);
+    return pending;
   }
 
   /**
@@ -721,13 +756,7 @@ export class StellarService implements OnModuleInit {
    * needed, `oraclePublicKey` is only the simulation's source account.
    */
   async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
-    const client = await StellarContract.Client.from({
-      contractId: tokenContractId,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.keypair.publicKey(),
-    });
+    const client = await this.getContractClient(tokenContractId);
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>
       (client as unknown as SacBalanceClient).balance({
         id: holderAddress,
@@ -910,13 +939,7 @@ export class StellarService implements OnModuleInit {
   async getReflectorPriceCents(reflectorContract: string, asset: string): Promise<bigint> {
     // Read-only simulation via contract.Client (like tokenBalance): no CLI
     // process and no secret — oraclePublicKey is only the simulation source.
-    const client = (await StellarContract.Client.from({
-      contractId: reflectorContract,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.oraclePublicKey,
-    })) as unknown as {
+    const client = (await this.getContractClient(reflectorContract)) as unknown as {
       lastprice(args: { asset: { tag: 'Other'; values: [string] } }): Promise<StellarContract.AssembledTransaction<{ price: bigint; timestamp: bigint } | undefined | null>>;
       decimals(): Promise<StellarContract.AssembledTransaction<number>>;
     };

@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Keypair, scValToNative } from '@stellar/stellar-sdk';
 import { marketSpec } from './contracts';
 import { buildSponsoredCallArgs, coerceWireArgs, feeBearingAmount, AUTH_ADDRESS_PARAM, SPONSORABLE_FUNCTIONS } from './wire-args';
@@ -85,6 +86,77 @@ describe('coerceWireArgs', () => {
     expect(args).not.toHaveProperty('user');
     expect(args).not.toHaveProperty('collateral_amount');
     expect(args).toHaveProperty('prediction');
+  });
+
+  it('rejects an invalid address argument with a 400 naming the argument', () => {
+    const wallet = Keypair.random().publicKey();
+    let caught: unknown;
+    try {
+      coerceWireArgs(marketSpec, 'transfer', {
+        from: wallet,
+        to: 'not-a-stellar-address',
+        prediction: 'Yes',
+        amount: '250',
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BadRequestException);
+    expect((caught as BadRequestException).getStatus()).toBe(400);
+    expect((caught as BadRequestException).message).toContain('to');
+  });
+
+  it('rejects a missing required argument with a 400 naming the argument', () => {
+    const wallet = Keypair.random().publicKey();
+    const other = Keypair.random().publicKey();
+    let caught: unknown;
+    try {
+      coerceWireArgs(marketSpec, 'transfer', {
+        from: wallet,
+        to: other,
+        prediction: 'Yes',
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BadRequestException);
+    expect((caught as BadRequestException).getStatus()).toBe(400);
+    expect((caught as BadRequestException).message).toContain('amount');
+  });
+
+  it('rejects an object-valued argument with a 400 naming the argument', () => {
+    const wallet = Keypair.random().publicKey();
+    const other = Keypair.random().publicKey();
+    let caught: unknown;
+    try {
+      coerceWireArgs(marketSpec, 'transfer', {
+        from: wallet,
+        to: other,
+        prediction: 'Yes',
+        amount: { nested: 'value' } as unknown as string,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BadRequestException);
+    expect((caught as BadRequestException).getStatus()).toBe(400);
+    expect((caught as BadRequestException).message).toContain('amount');
+  });
+
+  it('produces the same ScVals as before for valid calls', () => {
+    const wallet = Keypair.random().publicKey();
+    const other = Keypair.random().publicKey();
+    const args = coerceWireArgs(marketSpec, 'transfer', {
+      from: wallet,
+      to: other,
+      prediction: 'Yes',
+      amount: '250',
+    });
+    const scVals = marketSpec.funcArgsToScVals('transfer', args);
+    expect(scValToNative(scVals[0])).toBe(wallet);
+    expect(scValToNative(scVals[1])).toBe(other);
+    expect(scValToNative(scVals[2])).toBe('Yes');
+    expect(scValToNative(scVals[3])).toBe(250n);
   });
 });
 
