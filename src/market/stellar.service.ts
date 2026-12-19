@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { marketSpec, perpetualSpec, factorySpec, vaultSpec, mockRedstoneSpec } from './contracts';
 import type { OnChainMarket } from './market.types';
 import type { OnChainPerpetual } from './perpetual.types';
-import { redactSecrets, sanitizeCliError, extractContractId, parseReflectorPrice } from './stellar-cli-utils';
+import { sanitizeCliError, extractContractId, parseReflectorPrice } from './stellar-cli-utils';
 
 const execFileAsync = promisify(execFile);
 
@@ -366,19 +366,22 @@ export class StellarService implements OnModuleInit {
    * (issue #163).  Returns `null` when the account is not found on the
    * network — a new deployer key that has never been funded will return null
    * rather than throw, so the caller can present a warning without crashing.
+   * Any other failure (timeout, 5xx, DNS) is rethrown: reporting an RPC
+   * outage as "unfunded" would send an operator chasing the wrong problem.
    */
   async getAccountXlmBalanceStroops(publicKey: string): Promise<bigint | null> {
+    let account: Awaited<ReturnType<rpc.Server['getAccount']>>;
     try {
-      const account = await this.server.getAccount(publicKey);
-      const nativeBalance = account.balances.find(
-        (b: { asset_type: string }) => b.asset_type === 'native',
-      ) as { asset_type: 'native'; balance: string } | undefined;
-      if (!nativeBalance) return null;
-      // Stellar balances are in XLM with 7 decimal places; stroops = balance * 10_000_000
-      return BigInt(Math.round(parseFloat(nativeBalance.balance) * 10_000_000));
-    } catch {
-      return null;
+      account = await this.server.getAccount(publicKey);
+    } catch (err) {
+      if (isAccountNotFoundError(err)) return null;
+      throw err;
     }
+    const nativeBalance = account.balances.find(
+      (b: { asset_type: string }) => b.asset_type === 'native',
+    ) as { asset_type: 'native'; balance: string } | undefined;
+    if (!nativeBalance) return null;
+    return xlmToStroops(nativeBalance.balance);
   }
 
   /**
@@ -990,7 +993,7 @@ export class StellarService implements OnModuleInit {
       '--network-passphrase',
       this.networkPassphrase,
     ]);
-    const contractId = deploy.stdout.trim().split('\n').pop()!.trim();
+    const contractId = extractContractId(deploy.stdout);
     this.logger.log(`deployed ${label} contract ${contractId}`);
 
     await this.waitForContractVisible(contractId);
@@ -1054,15 +1057,17 @@ export class StellarService implements OnModuleInit {
         const message = timedOut
           ? `stellar CLI timed out after ${CLI_TIMEOUT_MS}ms`
           : ((err as { stderr?: string; message: string }).stderr ?? (err as Error).message);
-        if (timedOut && attempt === attempts) throw new Error(message);
-        if (attempt === attempts || (!timedOut && !isTransientStellarCliError(message))) throw err;
+        if (timedOut && attempt === attempts) throw sanitizeCliError(new Error(message));
+        if (attempt === attempts || (!timedOut && !isTransientStellarCliError(message))) {
+          throw sanitizeCliError(err);
+        }
         this.logger.warn(
           `stellar CLI call failed transiently (attempt ${attempt}/${attempts}), retrying: ${summaryLine(message)}`,
         );
         await sleep(CLI_RETRY_DELAY_MS);
       }
     }
-    throw lastErr;
+    throw sanitizeCliError(lastErr);
   }
 
   /** Polls the RPC for the contract instance entry until visible (up to 30s), so `initialize` doesn't race deploy propagation. */
@@ -1125,6 +1130,34 @@ interface RawOnChainPerpetual {
   initial_liquidity: bigint;
   last_price_cents: bigint;
   last_price_at: bigint;
+}
+
+/**
+ * True only for the SDK's "account does not exist" shape — a `NotFoundError`
+ * or an HTTP 404 — so `getAccountXlmBalanceStroops` can distinguish an
+ * unfunded account from an RPC outage.
+ */
+function isAccountNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; status?: number; response?: { status?: number }; message?: string };
+  if (e.name === 'NotFoundError') return true;
+  if (e.status === 404 || e.response?.status === 404) return true;
+  return typeof e.message === 'string' && /\b404\b|not found/i.test(e.message);
+}
+
+/**
+ * Exact XLM-string → stroops conversion (7 decimal places), avoiding the
+ * float rounding `parseFloat(balance) * 10_000_000` introduces.
+ */
+function xlmToStroops(balance: string): bigint {
+  const trimmed = balance.trim();
+  const negative = trimmed.startsWith('-');
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [wholePart, fracPart = ''] = unsigned.split('.');
+  const whole = wholePart === '' ? '0' : wholePart;
+  const frac = (fracPart + '0000000').slice(0, 7);
+  const stroops = BigInt(whole) * 10_000_000n + BigInt(frac);
+  return negative ? -stroops : stroops;
 }
 
 function normalizePerpetual(raw: RawOnChainPerpetual): OnChainPerpetual {
