@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Keypair, scValToNative } from '@stellar/stellar-sdk';
 import { marketSpec } from './contracts';
 import { buildSponsoredCallArgs, coerceWireArgs, feeBearingAmount, AUTH_ADDRESS_PARAM, SPONSORABLE_FUNCTIONS } from './wire-args';
@@ -85,6 +86,35 @@ describe('coerceWireArgs', () => {
     expect(args).not.toHaveProperty('user');
     expect(args).not.toHaveProperty('collateral_amount');
     expect(args).toHaveProperty('prediction');
+  });
+
+  it('rejects a non-string Prediction tag with a 400 listing the allowed values', () => {
+    let caught: unknown;
+    try {
+      coerceWireArgs(marketSpec, 'buy', { prediction: 1 } as unknown as Record<string, string>);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BadRequestException);
+    expect((caught as BadRequestException).message).toMatch(/prediction must be one of Yes, No/);
+  });
+
+  it('rejects an unknown Prediction tag with a 400 listing the allowed values', () => {
+    let caught: unknown;
+    try {
+      coerceWireArgs(marketSpec, 'buy', { prediction: 'Maybe' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BadRequestException);
+    expect((caught as BadRequestException).message).toMatch(/prediction must be one of Yes, No/);
+  });
+
+  it('still encodes valid Prediction tags exactly as before', () => {
+    for (const tag of ['Yes', 'No'] as const) {
+      const args = coerceWireArgs(marketSpec, 'buy', { prediction: tag });
+      expect(args.prediction).toEqual({ tag, values: undefined });
+    }
   });
 });
 

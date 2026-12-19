@@ -18,6 +18,7 @@ function makeController(nodeEnv: string, sessionTtlSecs = 3600): EmailAuthContro
     verifyCode: jest.fn().mockResolvedValue({ address: 'G...', sessionToken: 'jwt' }),
     requestCode: jest.fn().mockResolvedValue(undefined),
     verifySession: jest.fn(),
+    exportPrivateKey: jest.fn(),
   } as unknown as EmailAuthService;
 
   const config = {
@@ -84,5 +85,101 @@ describe('EmailAuthController cookie options', () => {
     const logoutRes = makeRes();
     ctrl.logout(logoutRes as unknown as Response);
     expect(logoutRes.clearCookie).toHaveBeenCalledWith('polaris_session', verifyOpts);
+  });
+});
+
+// ── #291/#292/#293: export-key step-up auth, caching headers, format ─────────
+
+describe('EmailAuthController exportKey', () => {
+  function makeExportController() {
+    const emailAuth = {
+      verifyCode: jest.fn(),
+      requestCode: jest.fn(),
+      verifySession: jest.fn().mockReturnValue({ email: 'a@b.com' }),
+      exportPrivateKey: jest.fn().mockResolvedValue({
+        privateKeyHex: 'ab'.repeat(32),
+        walletAddress: 'G...',
+        format: 'raw-p256-scalar-hex',
+      }),
+    } as unknown as EmailAuthService;
+
+    const config = {
+      get: jest.fn().mockImplementation((key: string) => {
+        if (key === 'sessionTtlSecs') return 3600;
+        return undefined;
+      }),
+    } as unknown as ConfigService;
+
+    const stellar = {} as unknown as StellarService;
+    const activity = { record: jest.fn() } as unknown as AdminActivityRepository;
+
+    const ctrl = new EmailAuthController(emailAuth, config, stellar, activity);
+    return { ctrl, emailAuth };
+  }
+
+  function makeExportRes(): {
+    cookie: jest.Mock;
+    clearCookie: jest.Mock;
+    setHeader: jest.Mock;
+  } {
+    return { cookie: jest.fn(), clearCookie: jest.fn(), setHeader: jest.fn() };
+  }
+
+  function makeReq(cookie?: string): { headers: Record<string, string> } {
+    return { headers: cookie ? { cookie } : {} };
+  }
+
+  it('sets Cache-Control: no-store and Pragma: no-cache on the response', async () => {
+    const { ctrl } = makeExportController();
+    const res = makeExportRes();
+    const req = makeReq('polaris_session=jwt');
+
+    await ctrl.exportKey({ code: '123456' }, req as never, res as unknown as Response);
+
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('Pragma', 'no-cache');
+  });
+
+  it('rejects a request with no code and never decrypts the key', async () => {
+    const { ctrl, emailAuth } = makeExportController();
+    const res = makeExportRes();
+    const req = makeReq('polaris_session=jwt');
+
+    await expect(
+      ctrl.exportKey({} as never, req as never, res as unknown as Response),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(emailAuth.exportPrivateKey).not.toHaveBeenCalled();
+  });
+
+  it('rejects a request with a wrong code and never decrypts the key', async () => {
+    const { ctrl, emailAuth } = makeExportController();
+    (emailAuth.exportPrivateKey as jest.Mock).mockRejectedValue(
+      new BadRequestException('Invalid or expired export code'),
+    );
+    const res = makeExportRes();
+    const req = makeReq('polaris_session=jwt');
+
+    await expect(
+      ctrl.exportKey({ code: '000000' }, req as never, res as unknown as Response),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(emailAuth.exportPrivateKey).toHaveBeenCalledWith('a@b.com', '000000');
+  });
+
+  it('returns the key with a format field when the code is valid', async () => {
+    const { ctrl } = makeExportController();
+    const res = makeExportRes();
+    const req = makeReq('polaris_session=jwt');
+
+    const result = await ctrl.exportKey(
+      { code: '123456' },
+      req as never,
+      res as unknown as Response,
+    );
+
+    expect(result).toEqual({
+      privateKeyHex: 'ab'.repeat(32),
+      walletAddress: 'G...',
+      format: 'raw-p256-scalar-hex',
+    });
   });
 });

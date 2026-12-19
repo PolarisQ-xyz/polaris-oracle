@@ -9,6 +9,33 @@ const HEX_RE = /^([0-9a-fA-F]{2})*$/;
 const UNSIGNED_INT_TYPES = new Set(['scSpecTypeU128', 'scSpecTypeU64']);
 
 /**
+ * Fallback variant names for the `Prediction` UDT enum, used when the spec
+ * doesn't expose the entry (or its union cases) — matches the compiled
+ * `polaris_market.wasm` spec, whose only two cases are `Yes` and `No`.
+ */
+const PREDICTION_FALLBACK_CASES = ['Yes', 'No'];
+
+/**
+ * Reads the valid variant names for the `Prediction` UDT enum from the spec,
+ * falling back to the hardcoded `Yes`/`No` pair if the entry or its union
+ * cases can't be read.
+ */
+function predictionCaseNames(spec: StellarContract.Spec): string[] {
+  try {
+    const entry = spec.findEntry('Prediction');
+    const cases = entry?.switch().name === 'scSpecEntryUdtEnumV0'
+      ? entry.udtEnumV0().cases().map((c) => c.name().toString())
+      : [];
+    if (cases.length > 0) {
+      return cases;
+    }
+  } catch {
+    // Fall through to the hardcoded cases below.
+  }
+  return PREDICTION_FALLBACK_CASES;
+}
+
+/**
  * JSON-transportable argument values from an HTTP request body: plain
  * numbers don't survive i128/u64 precision, and Buffers don't survive JSON
  * at all, so the wire convention is decimal-string for big integers,
@@ -143,7 +170,11 @@ export function coerceWireArgs(
       case 'scSpecTypeUdt': {
         const udtName = input.type().udt().name().toString();
         if (udtName === 'Prediction') {
-          out[name] = { tag: raw as string, values: undefined };
+          const allowed = predictionCaseNames(spec);
+          if (typeof raw !== 'string' || !allowed.includes(raw)) {
+            throw new BadRequestException(`${name} must be one of ${allowed.join(', ')}`);
+          }
+          out[name] = { tag: raw, values: undefined };
         } else {
           out[name] = raw;
         }

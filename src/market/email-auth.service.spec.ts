@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
 import { EmailAuthService } from './email-auth.service';
 
@@ -195,5 +195,125 @@ describe('EmailAuthService.requestCode — resend cooldown', () => {
     const row = rows.get(email);
     expect(row.code_hash).toBe(sha256(code));
     expect(row.code_hash).not.toContain(code);
+  });
+});
+
+describe('EmailAuthService.exportPrivateKey — step-up OTP and key format', () => {
+  const email = 'exporter@example.com';
+  const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+  // Build a real P-256 keypair so the round-trip test can check that the
+  // exported scalar actually derives the stored public key.
+  const { privateKey: nodePrivateKey, publicKey: nodePublicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = nodePrivateKey.export({ format: 'jwk' }) as { d: string; x: string; y: string };
+  const rawScalarHex = Buffer.from(jwk.d, 'base64url').toString('hex');
+  const publicKeyHex = Buffer.from(jwk.x, 'base64url').toString('hex') + Buffer.from(jwk.y, 'base64url').toString('hex');
+
+  function setup() {
+    const rows = new Map<string, any>();
+    const repo = {
+      getCode: jest.fn((e: string) => rows.get(e)),
+      saveCode: jest.fn((e: string, codeHash: string, expiresAt: number) => {
+        rows.set(e, { email: e, code_hash: codeHash, expires_at: expiresAt, attempts: 0, created_at: Date.now() });
+      }),
+      deleteCode: jest.fn((e: string) => rows.delete(e)),
+      incrementAttempts: jest.fn((e: string) => {
+        const row = rows.get(e);
+        if (row) row.attempts += 1;
+      }),
+      getWallet: jest.fn().mockReturnValue({
+        email,
+        address: 'CEXPORTWALLET',
+        public_key_hex: publicKeyHex,
+        encrypted_private_key: 'ciphertext',
+        created_at: Date.now(),
+      }),
+      saveWallet: jest.fn(),
+    };
+    const stellar = { deployWallet: jest.fn() };
+    const faucet = { tryConsume: jest.fn().mockReturnValue(false), fund: jest.fn() };
+    const sender = { send: jest.fn() };
+    const svc = new EmailAuthService(config(), repo as any, stellar as any, {} as any, faucet as any, sender as any);
+    // Stub decryption so the test never depends on the real ciphertext format.
+    (svc as any).decryptPrivateKey = jest.fn().mockReturnValue(Buffer.from(rawScalarHex, 'hex'));
+    return { svc, rows, repo, sender };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-01-01T00:00:00Z'));
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('rejects an export with no code and never decrypts the key', async () => {
+    const { svc } = setup();
+    await expect(svc.exportPrivateKey(email, undefined as any)).rejects.toThrow();
+    expect((svc as any).decryptPrivateKey).not.toHaveBeenCalled();
+  });
+
+  it('rejects a wrong code, counts the attempt, and never decrypts', async () => {
+    const { svc, repo } = setup();
+    await svc.requestExportCode(email);
+    const row = repo.getCode.mock.results[0].value ?? undefined;
+    expect(row).toBeUndefined(); // code lives in the repo map, not a stale mock result
+
+    await expect(svc.exportPrivateKey(email, '000000')).rejects.toThrow();
+    expect(repo.incrementAttempts).toHaveBeenCalledWith(email);
+    expect((svc as any).decryptPrivateKey).not.toHaveBeenCalled();
+  });
+
+  it('returns the key for a valid export-purpose code and notifies + logs', async () => {
+    const { svc, sender } = setup();
+    const warn = jest.spyOn((svc as any).logger ?? console, 'warn').mockImplementation(() => undefined);
+    await svc.requestExportCode(email);
+    const code = /(\d{6})/.exec(sender.send.mock.calls[0][2])![1];
+
+    const result = await svc.exportPrivateKey(email, code);
+
+    expect(result.privateKey).toBe(rawScalarHex);
+    expect(result.format).toBe('raw-p256-scalar-hex');
+    expect(sender.send).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalled();
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).not.toContain(email);
+    warn.mockRestore();
+  });
+
+  it('does not accept a login-purpose OTP as an export OTP', async () => {
+    const { svc, sender } = setup();
+    await svc.requestCode(email);
+    const loginCode = /(\d{6})/.exec(sender.send.mock.calls[0][2])![1];
+
+    await expect(svc.exportPrivateKey(email, loginCode)).rejects.toThrow();
+    expect((svc as any).decryptPrivateKey).not.toHaveBeenCalled();
+  });
+
+  it('round-trips the exported raw scalar to the stored public key', async () => {
+    const { svc, sender } = setup();
+    await svc.requestExportCode(email);
+    const code = /(\d{6})/.exec(sender.send.mock.calls[0][2])![1];
+
+    const { privateKey, format } = await svc.exportPrivateKey(email, code);
+    expect(format).toBe('raw-p256-scalar-hex');
+
+    const rebuilt = createPrivateKey({
+      key: {
+        kty: 'EC',
+        crv: 'P-256',
+        d: Buffer.from(privateKey, 'hex').toString('base64url'),
+        x: Buffer.from(publicKeyHex.slice(0, 64), 'hex').toString('base64url'),
+        y: Buffer.from(publicKeyHex.slice(64), 'hex').toString('base64url'),
+      },
+      format: 'jwk',
+    });
+    const derived = createPublicKey(rebuilt).export({ format: 'jwk' }) as { x: string; y: string };
+    const derivedHex =
+      Buffer.from(derived.x, 'base64url').toString('hex') + Buffer.from(derived.y, 'base64url').toString('hex');
+    expect(derivedHex).toBe(publicKeyHex);
+
+    // Sanity: the rebuilt key signs and the stored public key verifies.
+    const msg = Buffer.from('round-trip');
+    expect(verify('sha256', msg, nodePublicKey, sign('sha256', msg, rebuilt))).toBe(true);
   });
 });
