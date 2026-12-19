@@ -10,14 +10,19 @@ function makeRes(): { cookie: jest.Mock; clearCookie: jest.Mock } {
   return { cookie: jest.fn(), clearCookie: jest.fn() };
 }
 
-function makeController(nodeEnv: string, sessionTtlSecs = 3600): EmailAuthController {
+function makeController(
+  nodeEnv: string,
+  sessionTtlSecs = 3600,
+  session: { email: string } | null = null,
+): EmailAuthController {
   const originalEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = nodeEnv;
 
   const emailAuth = {
     verifyCode: jest.fn().mockResolvedValue({ address: 'G...', sessionToken: 'jwt' }),
     requestCode: jest.fn().mockResolvedValue(undefined),
-    verifySession: jest.fn(),
+    verifySession: jest.fn().mockResolvedValue(session),
+    logoutEverywhere: jest.fn().mockResolvedValue(undefined),
   } as unknown as EmailAuthService;
 
   const config = {
@@ -84,5 +89,36 @@ describe('EmailAuthController cookie options', () => {
     const logoutRes = makeRes();
     ctrl.logout(logoutRes as unknown as Response);
     expect(logoutRes.clearCookie).toHaveBeenCalledWith('polaris_session', verifyOpts);
+  });
+});
+
+// ── #294: logout everywhere ──────────────────────────────────────────────────
+
+describe('EmailAuthController logout everywhere', () => {
+  it('normal logout only clears the cookie and does not revoke sessions', async () => {
+    const ctrl = makeController('development', 3600, { email: 'a@b.com' });
+    const res = makeRes();
+    await ctrl.logout(res as unknown as Response);
+    expect(res.clearCookie).toHaveBeenCalledWith('polaris_session', expect.any(Object));
+    const emailAuth = (ctrl as unknown as { emailAuth: EmailAuthService }).emailAuth;
+    expect(emailAuth.logoutEverywhere).not.toHaveBeenCalled();
+  });
+
+  it('logout everywhere bumps session version for the session email and clears the cookie', async () => {
+    const ctrl = makeController('development', 3600, { email: 'a@b.com' });
+    const res = makeRes();
+    await ctrl.logout(res as unknown as Response, { everywhere: true });
+    const emailAuth = (ctrl as unknown as { emailAuth: EmailAuthService }).emailAuth;
+    expect(emailAuth.logoutEverywhere).toHaveBeenCalledWith('a@b.com');
+    expect(res.clearCookie).toHaveBeenCalledWith('polaris_session', expect.any(Object));
+  });
+
+  it('logout everywhere without a valid session still clears the cookie', async () => {
+    const ctrl = makeController('development', 3600, null);
+    const res = makeRes();
+    await ctrl.logout(res as unknown as Response, { everywhere: true });
+    const emailAuth = (ctrl as unknown as { emailAuth: EmailAuthService }).emailAuth;
+    expect(emailAuth.logoutEverywhere).not.toHaveBeenCalled();
+    expect(res.clearCookie).toHaveBeenCalledWith('polaris_session', expect.any(Object));
   });
 });

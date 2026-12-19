@@ -8,6 +8,8 @@ import type Database from 'better-sqlite3';
  */
 export const MIGRATIONS: readonly string[] = [
   '', // 1: baseline (current schema)
+  // 2: per-wallet session version, used to revoke all existing sessions
+  `ALTER TABLE email_wallets ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /**

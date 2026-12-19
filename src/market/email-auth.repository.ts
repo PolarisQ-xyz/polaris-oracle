@@ -18,6 +18,7 @@ export interface EmailWalletRow {
   public_key_hex: string;
   encrypted_private_key: string;
   created_at: number;
+  session_version: number;
 }
 
 /**
@@ -44,7 +45,8 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
         address TEXT NOT NULL UNIQUE,
         public_key_hex TEXT NOT NULL,
         encrypted_private_key TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        session_version INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS email_key_exports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +85,16 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
     this.db.prepare('DELETE FROM email_login_codes WHERE email = ?').run(email);
   }
 
+  /**
+   * Deletes the code row and reports whether one was actually removed. Used to
+   * consume an OTP only after the wallet exists and the session is issued, so a
+   * concurrent double-use loses the race and sees `false`.
+   */
+  consumeCode(email: string): boolean {
+    const result = this.db.prepare('DELETE FROM email_login_codes WHERE email = ?').run(email);
+    return result.changes > 0;
+  }
+
   getWallet(email: string): EmailWalletRow | undefined {
     return this.db.prepare('SELECT * FROM email_wallets WHERE email = ?').get(email) as
       | EmailWalletRow
@@ -101,6 +113,24 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
          VALUES (@email, @address, @publicKeyHex, @encryptedPrivateKey, @createdAt)`,
       )
       .run({ email, address, publicKeyHex, encryptedPrivateKey, createdAt: Date.now() });
+  }
+
+  /**
+   * Increments the wallet's session version, invalidating every JWT issued
+   * before the bump. Returns the new version, or the current version when no
+   * wallet row exists for `email`.
+   */
+  bumpSessionVersion(email: string): number {
+    const result = this.db
+      .prepare('UPDATE email_wallets SET session_version = session_version + 1 WHERE email = ?')
+      .run(email);
+    if (result.changes === 0) {
+      return 0;
+    }
+    const row = this.db
+      .prepare('SELECT session_version FROM email_wallets WHERE email = ?')
+      .get(email) as { session_version: number } | undefined;
+    return row?.session_version ?? 0;
   }
 
   /** Records an audit entry for each key export. */

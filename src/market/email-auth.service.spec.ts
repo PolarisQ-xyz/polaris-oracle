@@ -33,9 +33,11 @@ function pendingCodeRepo(email: string, code: string) {
       created_at: Date.now(),
     }),
     deleteCode: jest.fn(),
+    consumeCode: jest.fn(),
     incrementAttempts: jest.fn(),
     getWallet: jest.fn().mockReturnValue(undefined),
     saveWallet: jest.fn(),
+    bumpSessionVersion: jest.fn(),
   };
 }
 
@@ -105,6 +107,7 @@ describe('EmailAuthService — auto-funding a freshly created wallet', () => {
       address: 'CEXISTINGWALLET',
       public_key_hex: 'ab',
       encrypted_private_key: 'ciphertext',
+      session_version: 0,
       created_at: Date.now(),
     });
     const stellar = { deployWallet: jest.fn() };
@@ -142,9 +145,11 @@ describe('EmailAuthService.requestCode — resend cooldown', () => {
         rows.set(e, { email: e, code_hash: codeHash, expires_at: expiresAt, attempts: 0, created_at: Date.now() });
       }),
       deleteCode: jest.fn((e: string) => rows.delete(e)),
+      consumeCode: jest.fn((e: string) => rows.delete(e)),
       incrementAttempts: jest.fn(),
       getWallet: jest.fn().mockReturnValue(undefined),
       saveWallet: jest.fn(),
+      bumpSessionVersion: jest.fn(),
     };
     const stellar = { deployWallet: jest.fn().mockResolvedValue('CWALLET') };
     const faucet = { tryConsume: jest.fn().mockReturnValue(false), fund: jest.fn() };
@@ -195,5 +200,151 @@ describe('EmailAuthService.requestCode — resend cooldown', () => {
     const row = rows.get(email);
     expect(row.code_hash).toBe(sha256(code));
     expect(row.code_hash).not.toContain(code);
+  });
+});
+
+describe('EmailAuthService — session revocation via session_version', () => {
+  const email = 'revoke@example.com';
+  const code = '424242';
+
+  function setup() {
+    const wallets = new Map<string, any>();
+    const codes = new Map<string, any>();
+    const codeHash = createHash('sha256').update(code).digest('hex');
+    codes.set(email, {
+      email,
+      code_hash: codeHash,
+      expires_at: Date.now() + 60_000,
+      attempts: 0,
+      created_at: Date.now(),
+    });
+
+    const repo = {
+      getCode: jest.fn((e: string) => codes.get(e)),
+      saveCode: jest.fn(),
+      deleteCode: jest.fn((e: string) => codes.delete(e)),
+      consumeCode: jest.fn((e: string) => codes.delete(e)),
+      incrementAttempts: jest.fn(),
+      getWallet: jest.fn((e: string) => wallets.get(e)),
+      saveWallet: jest.fn((row: any) => wallets.set(row.email, row)),
+      bumpSessionVersion: jest.fn((e: string) => {
+        const row = wallets.get(e);
+        if (!row) return 0;
+        row.session_version = (row.session_version ?? 0) + 1;
+        return row.session_version;
+      }),
+    };
+    const stellar = { deployWallet: jest.fn().mockResolvedValue('CREVOKEWALLET') };
+    const faucet = { tryConsume: jest.fn().mockReturnValue(false), fund: jest.fn() };
+    const sender = { send: jest.fn() };
+    const svc = new EmailAuthService(
+      config(),
+      repo as any,
+      stellar as any,
+      {} as any,
+      faucet as any,
+      sender as any,
+    );
+    return { svc, repo, wallets, codes };
+  }
+
+  it('rejects an old token after session_version is bumped and accepts a new one', async () => {
+    const { svc, repo, codes } = setup();
+
+    const first = await svc.verifyCode(email, code);
+    expect(first.token).toBeTruthy();
+    await expect(svc.verifySession(first.token)).resolves.toMatchObject({ email });
+
+    // Bump the version (as logout-everywhere would) and confirm the old token dies.
+    repo.bumpSessionVersion(email);
+    await expect(svc.verifySession(first.token)).rejects.toThrow();
+
+    // Re-issue a code and log in again: the fresh token carries the new version.
+    codes.set(email, {
+      email,
+      code_hash: createHash('sha256').update(code).digest('hex'),
+      expires_at: Date.now() + 60_000,
+      attempts: 0,
+      created_at: Date.now(),
+    });
+    const second = await svc.verifyCode(email, code);
+    await expect(svc.verifySession(second.token)).resolves.toMatchObject({ email });
+  });
+
+  it('embeds session_version in the issued JWT claims', async () => {
+    const { svc } = setup();
+    const { token } = await svc.verifyCode(email, code);
+    const decoded = jwt.decode(token) as Record<string, unknown>;
+    expect(decoded.session_version).toBe(0);
+  });
+});
+
+describe('EmailAuthService — verifyCode ordering and single-use codes', () => {
+  const email = 'ordering@example.com';
+  const code = '135790';
+
+  function setup(deployImpl: jest.Mock) {
+    const codes = new Map<string, any>();
+    const wallets = new Map<string, any>();
+    const seedCode = () =>
+      codes.set(email, {
+        email,
+        code_hash: createHash('sha256').update(code).digest('hex'),
+        expires_at: Date.now() + 60_000,
+        attempts: 0,
+        created_at: Date.now(),
+      });
+    seedCode();
+
+    const repo = {
+      getCode: jest.fn((e: string) => codes.get(e)),
+      saveCode: jest.fn(),
+      deleteCode: jest.fn((e: string) => codes.delete(e)),
+      consumeCode: jest.fn((e: string) => codes.delete(e)),
+      incrementAttempts: jest.fn(),
+      getWallet: jest.fn((e: string) => wallets.get(e)),
+      saveWallet: jest.fn((row: any) => wallets.set(row.email, row)),
+      bumpSessionVersion: jest.fn(),
+    };
+    const stellar = { deployWallet: deployImpl };
+    const faucet = { tryConsume: jest.fn().mockReturnValue(false), fund: jest.fn() };
+    const sender = { send: jest.fn() };
+    const svc = new EmailAuthService(
+      config(),
+      repo as any,
+      stellar as any,
+      {} as any,
+      faucet as any,
+      sender as any,
+    );
+    return { svc, repo, codes, wallets, seedCode };
+  }
+
+  it('keeps the code valid when deployWallet fails, so a retry succeeds', async () => {
+    const deploy = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('tx_bad_seq'))
+      .mockResolvedValueOnce('CRETRYWALLET');
+    const { svc, codes } = setup(deploy);
+
+    await expect(svc.verifyCode(email, code)).rejects.toThrow();
+
+    // The code must still be present after the failed deploy.
+    expect(codes.has(email)).toBe(true);
+
+    const result = await svc.verifyCode(email, code);
+    expect(result.address).toBe('CRETRYWALLET');
+    expect(deploy).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not allow a successfully used code to be reused', async () => {
+    const deploy = jest.fn().mockResolvedValue('CONCEWALLET');
+    const { svc, codes } = setup(deploy);
+
+    await expect(svc.verifyCode(email, code)).resolves.toMatchObject({ address: 'CONCEWALLET' });
+    expect(codes.has(email)).toBe(false);
+
+    await expect(svc.verifyCode(email, code)).rejects.toThrow();
+    expect(deploy).toHaveBeenCalledTimes(1);
   });
 });
