@@ -492,6 +492,57 @@ describe('MarketService — settlement orchestration', () => {
       jest.useRealTimers();
     }
   });
+
+  it('arms N overdue markets present on boot BOOT_ARM_STAGGER_MS apart (#106)', async () => {
+    jest.useFakeTimers();
+    try {
+      const BOOT_ARM_STAGGER_MS = 2_000;
+      const repo = makeRepo();
+      const stellar = { settle: jest.fn().mockResolvedValue('TXHASH1'), cancel: jest.fn() };
+      const oracle = {
+        isAvailable: true,
+        waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('payload'), priceCents: undefined }),
+      };
+
+      // Three markets that all expired well before boot, each with a long
+      // grace period so none of them can be cancelled during the window
+      // under test.
+      const overdue = ['COVERDUE1', 'COVERDUE2', 'COVERDUE3'].map((contractId) =>
+        sample({ contractId, gracePeriodSecs: 3600, status: 'watching' }),
+      );
+      overdue.forEach((m) => repo.upsert(m));
+
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      svc.onModuleInit();
+
+      // The first overdue market is armed immediately.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(stellar.settle).toHaveBeenCalledTimes(1);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE1', Buffer.from('payload'));
+
+      // One millisecond short of the stagger interval: still only one armed.
+      await jest.advanceTimersByTimeAsync(BOOT_ARM_STAGGER_MS - 1);
+      expect(stellar.settle).toHaveBeenCalledTimes(1);
+
+      // At the stagger interval the second market arms.
+      await jest.advanceTimersByTimeAsync(1);
+      expect(stellar.settle).toHaveBeenCalledTimes(2);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE2', Buffer.from('payload'));
+
+      // The third arms one more stagger interval later.
+      await jest.advanceTimersByTimeAsync(BOOT_ARM_STAGGER_MS - 1);
+      expect(stellar.settle).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(stellar.settle).toHaveBeenCalledTimes(3);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE3', Buffer.from('payload'));
+
+      expect(svc.get('COVERDUE1')?.status).toBe('settled');
+      expect(svc.get('COVERDUE2')?.status).toBe('settled');
+      expect(svc.get('COVERDUE3')?.status).toBe('settled');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('MarketService — oracle cross-check', () => {
