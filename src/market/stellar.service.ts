@@ -783,12 +783,14 @@ export class StellarService implements OnModuleInit {
   // gotchas: `libdbus-1-3`) for correctness confidence on the piece most
   // likely to silently misbehave if hand-rolled blind.
   //
-  // `--source` is passed the raw secret directly (the CLI accepts a secret
-  // key or seed phrase as an alternative to a named identity). Uses
-  // `deployerSecretKey`/`deployerPublicKey`, not the main oracle key —
-  // `initialize`'s `admin` parameter is set to the *deployer's* public
-  // address below, and `admin.require_auth()` needs whichever key signs
-  // this transaction to match it. See the field doc comment on
+  // `--source` is passed the *named* CLI identity `deployerCliIdentity`
+  // (`polaris-oracle-deployer`), never the raw secret — the secret is
+  // registered with the CLI once per process by `ensureDeployerCliIdentity`
+  // (see its doc comment), which writes it to the child's stdin rather than
+  // argv. Uses `deployerSecretKey`/`deployerPublicKey`, not the main oracle
+  // key — `initialize`'s `admin` parameter is set to the *deployer's*
+  // public address below, and `admin.require_auth()` needs whichever key
+  // signs this transaction to match it. See the field doc comment on
   // `deployerKeypair` for why this split is safe and worth having.
   async deployMarket(params: CreateMarketParams): Promise<{ contractId: string; initTxHash: string }> {
     return this.deployAndInitialize(
@@ -975,6 +977,7 @@ export class StellarService implements OnModuleInit {
     initArgs: string[],
     readState: (contractId: string) => Promise<{ status: string }>,
   ): Promise<{ contractId: string; initTxHash: string }> {
+    await this.ensureDeployerCliIdentity();
     const network = this.config.get<string>('stellarNetwork')!;
     const deploy = await this.execStellarCli([
       'contract',
@@ -1036,6 +1039,58 @@ export class StellarService implements OnModuleInit {
         `initialize on ${contractId} reported AlreadyInitialized but the contract is Open on-chain — treating as already succeeded, not a failure (no initTxHash available for this reconciled path)`,
       );
       return { contractId, initTxHash: '' };
+    }
+  }
+
+  /**
+   * Registers `deployerSecretKey` with the local `stellar` CLI under the
+   * named identity `deployerCliIdentity`, so `--source polaris-oracle-deployer`
+   * resolves in a fresh container (the runtime image starts with an empty
+   * CLI config as the `node` user). Memoised in `deployerCliIdentityReady`
+   * so it runs at most once per process; a failed registration clears the
+   * memo so a later deploy can retry.
+   *
+   * The secret is written to the child's stdin (`stellar keys add <name>
+   * --secret-key` prompts for it) and never appears in argv. The thrown
+   * error is sanitized so the secret cannot leak through it.
+   */
+  private ensureDeployerCliIdentity(): Promise<void> {
+    if (!this.deployerCliIdentityReady) {
+      this.deployerCliIdentityReady = this.registerDeployerCliIdentity().catch((err) => {
+        this.deployerCliIdentityReady = null;
+        throw err;
+      });
+    }
+    return this.deployerCliIdentityReady;
+  }
+
+  private async registerDeployerCliIdentity(): Promise<void> {
+    const args = ['keys', 'add', this.deployerCliIdentity, '--secret-key'];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile(
+          'stellar',
+          args,
+          { timeout: CLI_TIMEOUT_MS, killSignal: 'SIGKILL' },
+          (err, _stdout, stderr) => {
+            if (err) {
+              const message = (stderr && stderr.trim()) || err.message;
+              reject(new Error(message));
+              return;
+            }
+            resolve();
+          },
+        );
+        child.stdin?.end(`${this.deployerSecretKey}\n`);
+      });
+    } catch (err) {
+      const message = sanitizeCliError(
+        (err as { stderr?: string; message: string }).stderr ?? (err as Error).message,
+        [this.deployerSecretKey],
+      );
+      throw new Error(
+        `[StellarService] failed to register deployer CLI identity "${this.deployerCliIdentity}": ${summaryLine(message)}`,
+      );
     }
   }
 
