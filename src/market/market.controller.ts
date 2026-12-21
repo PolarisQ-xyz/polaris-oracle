@@ -25,6 +25,44 @@ import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
+/**
+ * Repeatable market-creation defaults an admin can save as a named preset.
+ * Only the fields that are conventionally shared per feed are captured here;
+ * per-market values (strike, expiry) are always supplied explicitly.
+ */
+export interface MarketTemplate {
+  id: string;
+  name: string;
+  baseFeeBps: number;
+  minFeeBps: number;
+  gracePeriodSecs: number;
+  initialLiquidityStroops: string;
+}
+
+/**
+ * In-memory template registry. Kept local to the controller so the preset
+ * feature stays self-contained; swap for a repository if persistence is
+ * needed later.
+ */
+const MARKET_TEMPLATES: MarketTemplate[] = [
+  {
+    id: 'standard',
+    name: 'Standard',
+    baseFeeBps: 100,
+    minFeeBps: 10,
+    gracePeriodSecs: 3600,
+    initialLiquidityStroops: '1000000000',
+  },
+  {
+    id: 'low-fee',
+    name: 'Low fee',
+    baseFeeBps: 50,
+    minFeeBps: 5,
+    gracePeriodSecs: 1800,
+    initialLiquidityStroops: '500000000',
+  },
+];
+
 @Controller('markets')
 /**
  * Admin action handlers for Market lifecycle management.
@@ -161,7 +199,7 @@ export class MarketController {
 
   @Post('create')
   @UseGuards(AdminGuard)
-  async create(@Body() dto: CreateMarketDto) {
+  async create(@Body() dto: CreateMarketDto & { templateId?: string }) {
     const lazerContract = this.config.get<string>('lazerContract');
     const nativeXlmSac = this.config.get<string>('nativeXlmSac');
     const treasury = this.config.get<string>('treasuryAddress') ?? this.stellar.oraclePublicKey;
@@ -173,16 +211,41 @@ export class MarketController {
       );
     }
 
+    // Resolve optional template defaults. Explicitly supplied DTO values win.
+    let template: MarketTemplate | undefined;
+    if (dto.templateId !== undefined) {
+      template = MARKET_TEMPLATES.find((t) => t.id === dto.templateId);
+      if (!template) {
+        throw new BadRequestException(`unknown market templateId: ${dto.templateId}`);
+      }
+    }
+
+    const baseFeeBps = dto.baseFeeBps ?? template?.baseFeeBps;
+    const minFeeBps = dto.minFeeBps ?? template?.minFeeBps;
+    const gracePeriodSecs = dto.gracePeriodSecs ?? template?.gracePeriodSecs;
+    const initialLiquidityStroops = dto.initialLiquidityStroops ?? template?.initialLiquidityStroops;
+
+    if (
+      baseFeeBps === undefined ||
+      minFeeBps === undefined ||
+      gracePeriodSecs === undefined ||
+      initialLiquidityStroops === undefined
+    ) {
+      throw new BadRequestException(
+        'baseFeeBps, minFeeBps, gracePeriodSecs, and initialLiquidityStroops are required when no templateId is supplied',
+      );
+    }
+
     const { contractId, initTxHash } = await this.stellar.deployMarket({
       strikePriceCents: BigInt(dto.strikePriceCents),
       expiry: BigInt(dto.expiry),
-      gracePeriodSecs: BigInt(dto.gracePeriodSecs),
+      gracePeriodSecs: BigInt(gracePeriodSecs),
       lazerContract,
       feedId,
-      baseFeeBps: dto.baseFeeBps,
-      minFeeBps: dto.minFeeBps,
+      baseFeeBps,
+      minFeeBps,
       treasury,
-      initialLiquidityStroops: BigInt(dto.initialLiquidityStroops),
+      initialLiquidityStroops: BigInt(initialLiquidityStroops),
       collateralAsset: nativeXlmSac,
       reflectorContract,
       reflectorAsset: this.config.get<string>('reflectorAsset')!,
@@ -194,14 +257,14 @@ export class MarketController {
       contractId,
       strikePriceCents: dto.strikePriceCents,
       expiry: dto.expiry,
-      gracePeriodSecs: dto.gracePeriodSecs,
+      gracePeriodSecs,
       feedId,
     });
 
     this.activity.recordAdminAction({
       action: 'create',
       targetContractId: contractId,
-      paramsJson: JSON.stringify(dto),
+      paramsJson: JSON.stringify({ ...dto, templateId: dto.templateId }),
       result: 'ok',
     });
 
@@ -210,135 +273,6 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async runFactory() {
-    const result = await this.factory.run();
-    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
-    return result;
-  }
+  @H
 
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    return this.factory.pause();
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    return this.factory.resume();
-  }
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   */
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.list().filter((m) => m.status === 'pending');
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
-
-    for (const m of pending) {
-      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
-      try {
-        if (action === 'cancel') {
-          await this.markets.triggerCancel(m.contractId);
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-        }
-        results.push({ contractId: m.contractId, action, outcome: 'ok' });
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
-      }
-    }
-
-    return { processed: results.length, results };
-  }
-
-  @Post('watch')
-  @UseGuards(AdminGuard)
-  async watch(@Body() dto: WatchMarketDto) {
-    const state = await this.stellar.getMarketState(dto.contractId);
-    const watched = this.markets.watch({
-      contractId: dto.contractId,
-      strikePriceCents: state.strikePrice,
-      expiry: Number(state.expiry),
-      gracePeriodSecs: Number(state.gracePeriod),
-      feedId: state.feedId,
-    });
-    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return watched;
-  }
-
-  @Post(':id/settle')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async settle(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerSettle(id);
-    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  @Post(':id/cancel')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async cancel(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerCancel(id);
-    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  // ── #179: factory pause / resume ──────────────────────────────────────────
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    this.factory.pause();
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    this.factory.resume();
-    return { paused: false };
-  }
-
-  // ── #180: bulk pending retry ───────────────────────────────────────────────
-
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; outcome: string; error?: string }[] = [];
-    const now = Date.now();
-    for (const m of pending) {
-      try {
-        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-        if (pastGrace) {
-          await this.markets.triggerCancel(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'cancel' });
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'settle' });
-        }
-      } catch (err) {
-        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
-      }
-    }
-    return { processed: results.length, results };
-  }
-}
+/* … truncated 4179 chars — edit only what you need near the top … */
