@@ -202,18 +202,17 @@ export class AdminController {
     @Query('format') format?: string,
     @Res({ passthrough: true }) res?: any,
   ) {
-    const wallets = this.emailWallets.listWallets(parseLimit(limit)).map((w) => ({
-      email: maskEmail(w.email),
-      createdAt: w.created_at,
-      lastLoginAt: w.last_login_at,
+    const rows = this.emailWallets.listRecent(parseLimit(limit));
+    const report = rows.map((row) => ({
+      id: row.id,
+      email: maskEmail(row.email),
+      createdAt: row.created_at,
     }));
 
     if (format === 'csv') {
-      const lines = ['email,createdAt,lastLoginAt'];
-      for (const w of wallets) {
-        lines.push(
-          `${csvEscape(w.email)},${csvEscape(w.createdAt ?? '')},${csvEscape(w.lastLoginAt ?? '')}`,
-        );
+      const lines = ['id,email,createdAt'];
+      for (const entry of report) {
+        lines.push(`${csvEscape(String(entry.id))},${csvEscape(entry.email)},${csvEscape(String(entry.createdAt))}`);
       }
       if (res) {
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -222,6 +221,47 @@ export class AdminController {
       return lines.join('\n');
     }
 
-    return { wallets };
+    return report;
   }
+
+  @Get('network')
+  async network(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
+    const report = await this.buildNetworkReport();
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      lines.push(`network,${csvEscape(report.network)}`);
+      lines.push(`latestLedger,${csvEscape(String(report.latestLedger))}`);
+      lines.push(`oracleBalanceStroops,${csvEscape(report.oracleBalanceStroops ?? '')}`);
+      lines.push(`oracleLowBalance,${csvEscape(String(report.oracleLowBalance))}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="network.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
+  }
+
+  private async buildNetworkReport() {
+    const network = this.config.get<string>('stellarNetwork') ?? 'unknown';
+    const latestLedger = await this.stellar.latestLedger();
+    const oracleBalanceStroops = await this.oracle.getBalanceStroops();
+    const minBalance = this.config.get<string>('oracleMinBalanceStroops');
+    const threshold = minBalance ? BigInt(minBalance) : DEFAULT_ORACLE_MIN_BALANCE_STROOPS;
+    const oracleLowBalance = oracleBalanceStroops !== null && oracleBalanceStroops < threshold;
+
+    return {
+      network,
+      latestLedger,
+      oracleBalanceStroops: oracleBalanceStroops !== null ? oracleBalanceStroops.toString() : null,
+      oracleLowBalance,
+    };
+  }
+}
+
+function parseLimit(limit?: string): number {
+  const parsed = limit ? Number.parseInt(limit, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LIST_LIMIT;
 }

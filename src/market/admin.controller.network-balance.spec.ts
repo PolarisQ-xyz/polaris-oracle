@@ -150,4 +150,40 @@ describe('AdminController.network — XLM balance fields and low-balance warning
     await controller.network();
     expect(loggerWarnSpy).not.toHaveBeenCalled();
   });
+
+  it('returns CSV with text/csv content type and attachment disposition when format=csv', async () => {
+    const { controller } = makeController({
+      oracleBalance: 500_000_000n,
+      deployerBalance: 200_000_000n,
+    });
+    const res = {
+      setHeader: jest.fn(),
+      send: jest.fn(),
+    };
+    await controller.network('csv', res as never);
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv');
+    expect(res.setHeader).toHaveBeenCalledWith(
+      'Content-Disposition',
+      expect.stringContaining('attachment'),
+    );
+    expect(res.send).toHaveBeenCalledTimes(1);
+    const csv = res.send.mock.calls[0][0] as string;
+    expect(csv).toContain('oracleBalanceStroops');
+    expect(csv).toContain('500000000');
+    expect(csv).toContain('200000000');
+  });
+
+  it('preserves JSON behavior when format is absent or not csv', async () => {
+    const { controller } = makeController({
+      oracleBalance: 500_000_000n,
+      deployerBalance: 200_000_000n,
+    });
+    const res = {
+      setHeader: jest.fn(),
+      send: jest.fn(),
+    };
+    const result = await controller.network(undefined, res as never);
+    expect(res.send).not.toHaveBeenCalled();
+    expect(result.oracleBalanceStroops).toBe('500000000');
+  });
 });
