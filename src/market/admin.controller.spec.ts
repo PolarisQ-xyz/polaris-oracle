@@ -153,3 +153,49 @@ describe('AdminController.feeRevenue', () => {
     expect(result.totalStroops).toBe('0');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #47 — CSV export for admin read endpoints
+
+describe('AdminController — CSV export', () => {
+  it('overview returns CSV when format=csv', async () => {
+    const ctrl = makeController();
+    const csv = await ctrl.overview('csv');
+    expect(typeof csv).toBe('string');
+    expect(csv).toContain('vaultBalanceStroops');
+  });
+
+  it('feeRevenue returns CSV when format=csv', () => {
+    const activity = makeInMemoryActivity();
+    activity.recordWalletAction({ contractId: 'CM1', walletAddress: 'G1', functionName: 'buy', collateralAmount: '10000', feeBps: 100, txHash: 'TX1', source: 'passkey' });
+    const csv = makeController({ activity }).feeRevenue('csv');
+    expect(typeof csv).toBe('string');
+    expect(csv).toContain('CM1');
+  });
+
+  it('treasury returns CSV when format=csv', async () => {
+    const ctrl = makeController();
+    const csv = await ctrl.treasury('csv');
+    expect(typeof csv).toBe('string');
+    expect(csv).toContain('configured');
+  });
+
+  it('wallets returns CSV when format=csv', () => {
+    const ctrl = makeController();
+    const csv = ctrl.wallets('csv');
+    expect(typeof csv).toBe('string');
+  });
+
+  it('network returns CSV when format=csv', async () => {
+    const ctrl = makeController();
+    const csv = await ctrl.network('csv');
+    expect(typeof csv).toBe('string');
+    expect(csv).toContain('status');
+  });
+
+  it('settlementChecks returns CSV when format=csv', () => {
+    const ctrl = makeController();
+    const csv = ctrl.settlementChecks(undefined, 'csv');
+    expect(typeof csv).toBe('string');
+  });
+});
