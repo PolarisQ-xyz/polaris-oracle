@@ -148,16 +148,28 @@ export class AdminController {
 
   /** No deposit history — deposits are operator-initiated directly via the Stellar CLI, never touching this backend. Withdrawals below are only the ones this backend itself made (market-factory seed funding). */
   @Get('treasury')
-  async treasury(@Query('limit') limit?: string) {
+  async treasury(
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: any,
+  ) {
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
-      return { configured: false as const };
+      const unconfigured = { configured: false as const };
+      if (format === 'csv') {
+        if (res) {
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
+        }
+        return 'configured\nfalse';
+      }
+      return unconfigured;
     }
     const [balance, totalDeposited] = await Promise.all([
       this.stellar.vaultBalance(vaultContract),
       this.stellar.vaultTotalDeposited(vaultContract),
     ]);
-    return {
+    const report = {
       configured: true as const,
       vaultContract,
       balanceStroops: balance.toString(),
@@ -165,6 +177,23 @@ export class AdminController {
       recentWithdrawals: this.activity.getRecentVaultFlows(parseLimit(limit)),
       failedRedemptions: this.activity.getFailedVaultRedemptions(),
     };
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      lines.push(`configured,${csvEscape(String(report.configured))}`);
+      lines.push(`vaultContract,${csvEscape(report.vaultContract)}`);
+      lines.push(`balanceStroops,${csvEscape(report.balanceStroops)}`);
+      lines.push(`totalDepositedStroops,${csvEscape(report.totalDepositedStroops)}`);
+      lines.push(`recentWithdrawals,${csvEscape(String(report.recentWithdrawals.length))}`);
+      lines.push(`failedRedemptions,${csvEscape(String(report.failedRedemptions.length))}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
@@ -191,26 +220,4 @@ export class AdminController {
         vaultContractId: vaultContract,
         amountStroops: '0',
         marketContractId,
-        txHash: undefined,
-        direction: 'in',
-        status: 'failed',
-        error: message,
-      });
-      return { ok: false as const, error: message };
-    }
-  }
-
-  /**
-   * Passkey-wallet coverage here means "seen since this dashboard shipped,"
-   * not exhaustive — there's no registry, on-chain or off, of every passkey
-   * wallet ever deployed (see `wallet.controller.ts`'s `deploy` handler,
-   * which never persists anything). Email wallets ARE exhaustive, since
-   * every one is created through and recorded by this backend.
-   */
-  @Get('wallets')
-  wallets() {
-    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
-    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the emai
-
-/* … truncated 4199 chars — edit only what you need near the top … */
+        txHash: unde

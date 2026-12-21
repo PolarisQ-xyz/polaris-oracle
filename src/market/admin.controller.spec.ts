@@ -113,6 +113,43 @@ describe('AdminController.treasury — vault-unconfigured', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Issue #63 — CSV export on GET /admin/treasury
+
+describe('AdminController.treasury — CSV export', () => {
+  it('returns CSV with text/csv content type and attachment disposition when format=csv', async () => {
+    const stellar = {
+      vaultBalance: jest.fn().mockResolvedValue(1234n),
+      vaultTotalDeposited: jest.fn().mockResolvedValue(5678n),
+    } as unknown as StellarService;
+    const ctrl = makeController({ stellar, configValues: { VAULT_CONTRACT: 'CVAULT' } });
+    const res = { setHeader: jest.fn() } as unknown as { setHeader: jest.Mock };
+
+    const body = await ctrl.treasury('csv', res as never);
+
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv; charset=utf-8');
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Disposition', 'attachment; filename="treasury-report.csv"');
+    expect(typeof body).toBe('string');
+    expect(body).toContain('vaultBalanceStroops');
+    expect(body).toContain('1234');
+    expect(body).toContain('5678');
+  });
+
+  it('keeps JSON response when format is absent or not csv', async () => {
+    const stellar = {
+      vaultBalance: jest.fn().mockResolvedValue(1234n),
+      vaultTotalDeposited: jest.fn().mockResolvedValue(5678n),
+    } as unknown as StellarService;
+    const ctrl = makeController({ stellar, configValues: { VAULT_CONTRACT: 'CVAULT' } });
+    const res = { setHeader: jest.fn() } as unknown as { setHeader: jest.Mock };
+
+    const result = await ctrl.treasury('json', res as never);
+
+    expect(res.setHeader).not.toHaveBeenCalled();
+    expect(result).toEqual({ configured: true, vaultBalanceStroops: '1234', vaultTotalDepositedStroops: '5678' });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Issue #169 — feeRevenue bigint math and null-row skipping
 
 describe('AdminController.feeRevenue', () => {
