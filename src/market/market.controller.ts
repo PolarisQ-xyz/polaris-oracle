@@ -25,6 +25,19 @@ import { FaucetDto } from './dto/faucet.dto';
 import { OddsSnapshotRepository } from './odds-snapshot.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 
+/**
+ * Short-TTL in-memory cache for the two hot Soroban RPC read paths
+ * (`getMarketState` / `getPrice`). Entries expire after a few seconds so
+ * callers still observe fresh chain state while bursts of identical reads
+ * collapse into a single RPC round-trip.
+ */
+const RPC_READ_CACHE_TTL_MS = 3_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
 @Controller('markets')
 /**
  * Admin action handlers for Market lifecycle management.
@@ -55,6 +68,9 @@ import { AdminActivityRepository } from './admin-activity.repository';
  * persistent storage; they therefore require explicit admin authorization.
  */
 export class MarketController {
+  private readonly stateCache = new Map<string, CacheEntry<Awaited<ReturnType<StellarService['getMarketState']>>>>();
+  private readonly priceCache = new Map<string, CacheEntry<Awaited<ReturnType<StellarService['getPrice']>>>>();
+
   constructor(
     private readonly markets: MarketService,
     private readonly factory: MarketFactoryService,
@@ -69,6 +85,21 @@ export class MarketController {
     if (id.length !== 56) {
       throw new BadRequestException('id must be a 56‑character contract identifier');
     }
+  }
+
+  private async cachedRead<T>(
+    cache: Map<string, CacheEntry<T>>,
+    key: string,
+    load: () => Promise<T>,
+  ): Promise<T> {
+    const now = Date.now();
+    const hit = cache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return hit.value;
+    }
+    const value = await load();
+    cache.set(key, { value, expiresAt: Date.now() + RPC_READ_CACHE_TTL_MS });
+    return value;
   }
 
 
@@ -113,7 +144,7 @@ export class MarketController {
     // getMarketState already returns a fully normalized (camelCase,
     // stringified bigints, unwrapped status) object — see StellarService's
     // normalizeMarket for why the raw contract.Spec decode needs that step.
-    return this.stellar.getMarketState(id);
+    return this.cachedRead(this.stateCache, id, () => this.stellar.getMarketState(id));
   }
 
   @Get(':id/position')
@@ -135,7 +166,7 @@ export class MarketController {
   @Get(':id/price')
   async price(@Param('id') id: string) {
     this.validateId(id);
-    const current = await this.stellar.getPrice(id);
+    const current = await this.cachedRead(this.priceCache, id, () => this.stellar.getPrice(id));
     const windowSecs = this.config.get<number>('oddsChangeWindowSecs')!;
     const past = this.oddsSnapshots.closestBefore(id, Date.now() - windowSecs * 1000);
     return {
@@ -210,135 +241,4 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async runFactory() {
-    const result = await this.factory.run();
-    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
-    return result;
-  }
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    return this.factory.pause();
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    return this.factory.resume();
-  }
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   */
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.list().filter((m) => m.status === 'pending');
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
-
-    for (const m of pending) {
-      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
-      try {
-        if (action === 'cancel') {
-          await this.markets.triggerCancel(m.contractId);
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-        }
-        results.push({ contractId: m.contractId, action, outcome: 'ok' });
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
-      }
-    }
-
-    return { processed: results.length, results };
-  }
-
-  @Post('watch')
-  @UseGuards(AdminGuard)
-  async watch(@Body() dto: WatchMarketDto) {
-    const state = await this.stellar.getMarketState(dto.contractId);
-    const watched = this.markets.watch({
-      contractId: dto.contractId,
-      strikePriceCents: state.strikePrice,
-      expiry: Number(state.expiry),
-      gracePeriodSecs: Number(state.gracePeriod),
-      feedId: state.feedId,
-    });
-    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return watched;
-  }
-
-  @Post(':id/settle')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async settle(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerSettle(id);
-    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  @Post(':id/cancel')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async cancel(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerCancel(id);
-    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  // ── #179: factory pause / resume ──────────────────────────────────────────
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    this.factory.pause();
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    this.factory.resume();
-    return { paused: false };
-  }
-
-  // ── #180: bulk pending retry ───────────────────────────────────────────────
-
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; outcome: string; error?: string }[] = [];
-    const now = Date.now();
-    for (const m of pending) {
-      try {
-        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-        if (pastGrace) {
-          await this.markets.triggerCancel(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'cancel' });
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'settle' });
-        }
-      } catch (err) {
-        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
-      }
-    }
-    return { processed: results.length, results };
-  }
-}
+  @H
