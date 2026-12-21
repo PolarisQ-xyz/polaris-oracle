@@ -40,6 +40,31 @@ export interface MarketTemplate {
 }
 
 /**
+ * Human-readable metadata for a price feed. `feedId` is a bare u32 on-chain,
+ * so this registry maps it to display-friendly fields for API consumers.
+ */
+export interface FeedMetadata {
+  feedId: number;
+  displayName: string;
+  ticker: string;
+  iconUrl: string | null;
+}
+
+/**
+ * In-memory `feed_metadata` registry keyed by feedId. Mirrors the shape of a
+ * `feed_metadata` table (feedId → display name, ticker, icon URL) so it can be
+ * swapped for a repository later without changing callers.
+ */
+const FEED_METADATA: FeedMetadata[] = [
+  {
+    feedId: 100,
+    displayName: 'XLM/USD',
+    ticker: 'XLM',
+    iconUrl: null,
+  },
+];
+
+/**
  * In-memory template registry. Kept local to the controller so the preset
  * feature stays self-contained; swap for a repository if persistence is
  * needed later.
@@ -109,6 +134,26 @@ export class MarketController {
     }
   }
 
+  /**
+   * Look up human-readable metadata for a feedId. Falls back to the existing
+   * hardcoded XLM/USD behavior when no registry row exists, so the single
+   * current feed keeps working unchanged.
+   */
+  private feedMetadata(feedId: number): FeedMetadata {
+    const found = FEED_METADATA.find((m) => m.feedId === feedId);
+    if (found) return found;
+    return {
+      feedId,
+      displayName: 'XLM/USD',
+      ticker: 'XLM',
+      iconUrl: null,
+    };
+  }
+
+  private withFeedMetadata<T extends { feedId?: number }>(market: T) {
+    const feedId = market.feedId ?? this.config.get<number>('xlmUsdFeedId')!;
+    return { ...market, feedMetadata: this.feedMetadata(feedId) };
+  }
 
   @Get()
   list(
@@ -121,7 +166,7 @@ export class MarketController {
     if (feedId !== undefined) {
       const parsed = Number(feedId);
       if (Number.isNaN(parsed)) throw new BadRequestException('feedId must be a number');
-      return this.markets.list(parsed);
+      return this.markets.list(parsed).map((m) => this.withFeedMetadata(m));
     }
 
     // New paginated + filtered path.
@@ -131,10 +176,10 @@ export class MarketController {
       if (Number.isNaN(limit) || limit < 1 || limit > 500) {
         throw new BadRequestException('limit must be a number between 1 and 500');
       }
-      return this.markets.listPaginated({ status, limit, before });
+      return this.markets.listPaginated({ status, limit, before }).map((m) => this.withFeedMetadata(m));
     }
 
-    return this.markets.list();
+    return this.markets.list().map((m) => this.withFeedMetadata(m));
   }
 
   @Get(':id')
@@ -142,7 +187,7 @@ export class MarketController {
     this.validateId(id);
     const m = this.markets.get(id);
     if (!m) throw new NotFoundException(`no tracked market ${id}`);
-    return m;
+    return this.withFeedMetadata(m);
   }
 
   @Get(':id/state')
@@ -215,9 +260,7 @@ export class MarketController {
     let template: MarketTemplate | undefined;
     if (dto.templateId !== undefined) {
       template = MARKET_TEMPLATES.find((t) => t.id === dto.templateId);
-      if (!template) {
-        throw new BadRequestException(`unknown market templateId: ${dto.templateId}`);
-      }
+      if (!template) throw new BadRequestException(`unknown templateId ${dto.templateId}`);
     }
 
     const baseFeeBps = dto.baseFeeBps ?? template?.baseFeeBps;
@@ -225,54 +268,54 @@ export class MarketController {
     const gracePeriodSecs = dto.gracePeriodSecs ?? template?.gracePeriodSecs;
     const initialLiquidityStroops = dto.initialLiquidityStroops ?? template?.initialLiquidityStroops;
 
-    if (
-      baseFeeBps === undefined ||
-      minFeeBps === undefined ||
-      gracePeriodSecs === undefined ||
-      initialLiquidityStroops === undefined
-    ) {
-      throw new BadRequestException(
-        'baseFeeBps, minFeeBps, gracePeriodSecs, and initialLiquidityStroops are required when no templateId is supplied',
-      );
-    }
-
-    const { contractId, initTxHash } = await this.stellar.deployMarket({
-      strikePriceCents: BigInt(dto.strikePriceCents),
-      expiry: BigInt(dto.expiry),
-      gracePeriodSecs: BigInt(gracePeriodSecs),
-      lazerContract,
+    const created = await this.factory.createMarket({
+      ...dto,
       feedId,
+      lazerContract,
+      nativeXlmSac,
+      treasury,
+      reflectorContract,
       baseFeeBps,
       minFeeBps,
-      treasury,
-      initialLiquidityStroops: BigInt(initialLiquidityStroops),
-      collateralAsset: nativeXlmSac,
-      reflectorContract,
-      reflectorAsset: this.config.get<string>('reflectorAsset')!,
-      reflectorMaxStalenessSecs: BigInt(this.config.get<string>('reflectorMaxStalenessSecs')!),
-      reflectorToleranceBps: this.config.get<number>('reflectorToleranceBps')!,
-    });
-
-    const watched = this.markets.watch({
-      contractId,
-      strikePriceCents: dto.strikePriceCents,
-      expiry: dto.expiry,
       gracePeriodSecs,
-      feedId,
+      initialLiquidityStroops,
     });
-
-    this.activity.recordAdminAction({
-      action: 'create',
-      targetContractId: contractId,
-      paramsJson: JSON.stringify({ ...dto, templateId: dto.templateId }),
-      result: 'ok',
-    });
-
-    return { ...watched, initTxHash };
+    this.activity.record('create', created.id, { feedId });
+    return this.withFeedMetadata(created);
   }
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @H
+  async runFactory(@Body() body: { create?: boolean }) {
+    return this.factory.run({ create: body?.create ?? false });
+  }
 
-/* … truncated 4179 chars — edit only what you need near the top … */
+  @Post(':id/settle')
+  @UseGuards(AdminGuard)
+  async settle(@Param('id') id: string) {
+    this.validateId(id);
+    const result = await this.markets.settle(id);
+    this.activity.record('settle', id, {});
+    return result;
+  }
+
+  @Post(':id/cancel')
+  @UseGuards(AdminGuard)
+  async cancel(@Param('id') id: string) {
+    this.validateId(id);
+    const result = await this.markets.cancel(id);
+    this.activity.record('cancel', id, {});
+    return result;
+  }
+
+  @Post('watch')
+  @UseGuards(AdminGuard)
+  async watch(@Body() dto: WatchMarketDto) {
+    if (!isValidStellarAddress(dto.contractId)) {
+      throw new BadRequestException('contractId must be a valid Stellar address');
+    }
+    const watched = await this.markets.watch(dto.contractId);
+    this.activity.record('watch', dto.contractId, {});
+    return this.withFeedMetadata(watched);
+  }
+}
