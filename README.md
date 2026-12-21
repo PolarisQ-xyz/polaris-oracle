@@ -721,3 +721,8 @@ that applies to fund-safety-critical code.
 ## License
 
 [MIT](./LICENSE)
+
+## Handsoff notes
+
+<!-- handsoff-issue-57 -->
+- #57: Multi-oracle-leg management UX for admins (rotate/add a RedStone or Reflector config post-creation)
