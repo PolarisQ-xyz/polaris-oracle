@@ -196,28 +196,32 @@ export class AdminController {
     return report;
   }
 
-  /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
-  @Get('treasury/retry-redeem')
-  async retryRedeem(@Query('marketContractId') marketContractId: string) {
-    const vaultContract = this.config.get<string>('vaultContract');
-    if (!vaultContract) {
-      return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
+  @Get('wallets')
+  wallets(
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: any,
+  ) {
+    const wallets = this.emailWallets.listWallets(parseLimit(limit)).map((w) => ({
+      email: maskEmail(w.email),
+      createdAt: w.created_at,
+      lastLoginAt: w.last_login_at,
+    }));
+
+    if (format === 'csv') {
+      const lines = ['email,createdAt,lastLoginAt'];
+      for (const w of wallets) {
+        lines.push(
+          `${csvEscape(w.email)},${csvEscape(w.createdAt ?? '')},${csvEscape(w.lastLoginAt ?? '')}`,
+        );
+      }
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="wallets.csv"');
+      }
+      return lines.join('\n');
     }
-    try {
-      const txHash = await this.stellar.vaultRedeemFromMarket(vaultContract, marketContractId);
-      this.activity.recordVaultFlow({
-        vaultContractId: vaultContract,
-        amountStroops: '0',
-        marketContractId,
-        txHash,
-        direction: 'in',
-        status: 'ok',
-      });
-      return { ok: true as const, txHash };
-    } catch (err) {
-      const message = (err as Error).message;
-      this.activity.recordVaultFlow({
-        vaultContractId: vaultContract,
-        amountStroops: '0',
-        marketContractId,
-        txHash: unde
+
+    return { wallets };
+  }
+}

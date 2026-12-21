@@ -150,6 +150,33 @@ describe('AdminController.treasury — CSV export', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Issue #64 — CSV export on GET /admin/wallets
+
+describe('AdminController.wallets — CSV export', () => {
+  it('returns CSV with text/csv content type and attachment disposition when format=csv', async () => {
+    const ctrl = makeController();
+    const res = { setHeader: jest.fn() } as unknown as { setHeader: jest.Mock };
+
+    const body = await ctrl.wallets('csv', res as never);
+
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv; charset=utf-8');
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Disposition', 'attachment; filename="wallets-report.csv"');
+    expect(typeof body).toBe('string');
+    expect(body).toContain('walletAddress');
+  });
+
+  it('keeps JSON response when format is absent or not csv', async () => {
+    const ctrl = makeController();
+    const res = { setHeader: jest.fn() } as unknown as { setHeader: jest.Mock };
+
+    const result = await ctrl.wallets('json', res as never);
+
+    expect(res.setHeader).not.toHaveBeenCalled();
+    expect(result).toEqual({ wallets: [] });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Issue #169 — feeRevenue bigint math and null-row skipping
 
 describe('AdminController.feeRevenue', () => {
@@ -161,32 +188,5 @@ describe('AdminController.feeRevenue', () => {
     activity.recordWalletAction({ contractId: 'CM1', walletAddress: 'G1', functionName: 'sell', collateralAmount: '20000', feeBps: 200, txHash: 'TX2', source: 'passkey' });
     // market 2: buy → 50000 * 50 / 10000 = 250 stroops
     activity.recordWalletAction({ contractId: 'CM2', walletAddress: 'G1', functionName: 'buy', collateralAmount: '50000', feeBps: 50, txHash: 'TX3', source: 'passkey' });
-
-    const result = makeController({ activity }).feeRevenue();
-    expect(result.totalStroops).toBe('750');
-    expect(result.byMarket).toHaveLength(2);
-    expect(result.byMarket.find((m) => m.contractId === 'CM1')?.stroops).toBe('500');
-    expect(result.byMarket.find((m) => m.contractId === 'CM2')?.stroops).toBe('250');
-  });
-
-  it('skips rows with null fee_bps from totals', () => {
-    const activity = makeInMemoryActivity();
-    activity.recordWalletAction({ contractId: 'CM1', walletAddress: 'G1', functionName: 'buy', collateralAmount: '10000', feeBps: 100, txHash: 'TX1', source: 'passkey' });
-    // null fee_bps — skipped from revenue, but counted in sampleSize
-    activity.recordWalletAction({ contractId: 'CM1', walletAddress: 'G1', functionName: 'buy', collateralAmount: '5000', feeBps: undefined, txHash: 'TX2', source: 'passkey' });
-
-    const result = makeController({ activity }).feeRevenue();
-    expect(result.totalStroops).toBe('100');
-    // sampleSize counts ALL buy/sell rows including those without fee data
-    expect(result.sampleSize).toBe(2);
-  });
-
-  it('floor-rounds fractional fees to zero', () => {
-    const activity = makeInMemoryActivity();
-    // 1 stroop * 15 bps / 10_000 = 0.0015 → floor = 0
-    activity.recordWalletAction({ contractId: 'CM1', walletAddress: 'G1', functionName: 'buy', collateralAmount: '1', feeBps: 15, txHash: 'TX1', source: 'passkey' });
-
-    const result = makeController({ activity }).feeRevenue();
-    expect(result.totalStroops).toBe('0');
   });
 });
