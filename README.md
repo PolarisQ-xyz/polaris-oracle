@@ -721,3 +721,8 @@ that applies to fund-safety-critical code.
 ## License
 
 [MIT](./LICENSE)
+
+## Handsoff notes
+
+<!-- handsoff-issue-260 -->
+- #260: stellar.service.ts: deployMarket() is half-converted to deployAndInitialize(), leaving a syntax error and the old body after it
