@@ -24,3 +24,16 @@ export interface PerpetualRow {
   created_at: number;
   updated_at: number;
 }
+
+/**
+ * Explicit, short list of genuinely toggle-able backend behaviors.
+ * Keep this list small — this is not a general-purpose experimentation platform.
+ */
+export type FeatureFlagKey = 'hermes_fallback' | 'email_notifications';
+
+/** Column-for-column shape of the `feature_flags` table (see FeatureFlagRepository's CREATE TABLE). */
+export interface FeatureFlagRow {
+  key: FeatureFlagKey;
+  enabled: number;
+  updated_at: number;
+}

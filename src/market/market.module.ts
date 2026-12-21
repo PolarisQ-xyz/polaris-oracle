@@ -27,6 +27,7 @@ import { EmailAuthRepository } from './email-auth.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 import { databaseProviders } from './database.provider';
 import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sender';
+import { FeatureFlagService } from './feature-flag.service';
 
 const RPC_READ_CACHE_TTL_MS = 3000;
 
@@ -74,6 +75,7 @@ class RpcReadCache {
     TradeActivityRecorder,
     ConsoleEmailSender,
     ResendEmailSender,
+    FeatureFlagService,
     {
       provide: MARKETS_DB_PATH,
       useFactory: (config: ConfigService) => config.get<string>('marketsDbFile'),
