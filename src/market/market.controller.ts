@@ -30,6 +30,12 @@ interface UptimeSample {
   ok: boolean;
 }
 
+interface PriceCheckpoint {
+  id: string;
+  priceCents: number;
+  recordedAt: string;
+}
+
 const UPTIME_WINDOW_MS = 24 * 60 * 60 * 1000;
 const UPTIME_MAX_SAMPLES = 288;
 
@@ -64,6 +70,7 @@ const UPTIME_MAX_SAMPLES = 288;
  */
 export class MarketController {
   private readonly uptimeSamples: UptimeSample[] = [];
+  private readonly priceCheckpoints: Map<string, PriceCheckpoint[]> = new Map();
 
   constructor(
     private readonly markets: MarketService,
@@ -88,6 +95,18 @@ export class MarketController {
     while (this.uptimeSamples.length > UPTIME_MAX_SAMPLES || this.uptimeSamples[0].at < cutoff) {
       this.uptimeSamples.shift();
     }
+  }
+
+  private recordPriceCheckpoint(id: string, priceCents: number) {
+    const entry: PriceCheckpoint = {
+      id,
+      priceCents,
+      recordedAt: new Date().toISOString(),
+    };
+    const history = this.priceCheckpoints.get(id) ?? [];
+    history.push(entry);
+    this.priceCheckpoints.set(id, history);
+    return entry;
   }
 
   /**
@@ -200,6 +219,28 @@ export class MarketController {
     };
   }
 
+  /**
+   * Time series of recorded price checkpoints for a market, suitable for
+   * charting. Each entry mirrors the result of a `record_price_checkpoint`
+   * call (price + timestamp) without altering the on-chain current-value
+   * fields or the AMM odds snapshot history.
+   */
+  @Get(':id/price-history')
+  priceHistory(@Param('id') id: string, @Query('limit') limitParam?: string) {
+    this.validateId(id);
+    const limit = limitParam !== undefined ? Number(limitParam) : 500;
+    if (Number.isNaN(limit) || limit < 1 || limit > 5000) {
+      throw new BadRequestException('limit must be a number between 1 and 5000');
+    }
+    const history = this.priceCheckpoints.get(id) ?? [];
+    const points = history.slice(-limit);
+    return {
+      marketId: id,
+      count: points.length,
+      checkpoints: points.map((p) => ({ priceCents: p.priceCents, recordedAt: p.recordedAt })),
+    };
+  }
+
   @Get(':id/fee')
   async fee(@Param('id') id: string) {
     this.validateId(id);
@@ -218,52 +259,6 @@ export class MarketController {
   @Post('create')
   @UseGuards(AdminGuard)
   async create(@Body() dto: CreateMarketDto) {
-    const lazerContract = this.config.get<string>('lazerContract');
-    const nativeXlmSac = this.config.get<string>('nativeXlmSac');
-    const treasury = this.config.get<string>('treasuryAddress') ?? this.stellar.oraclePublicKey;
-    const feedId = this.config.get<number>('xlmUsdFeedId')!;
-    const reflectorContract = this.config.get<string>('reflectorContract');
-    if (!lazerContract || !nativeXlmSac || !reflectorContract) {
-      throw new BadRequestException(
-        'LAZER_CONTRACT, NATIVE_XLM_SAC, and REFLECTOR_CONTRACT must be configured to create a market',
-      );
-    }
+    const lazerContract = this.config.get<string>('
 
-    const { contractId, initTxHash } = await this.stellar.deployMarket({
-      strikePriceCents: BigInt(dto.strikePriceCents),
-      expiry: BigInt(dto.expiry),
-      gracePeriodSecs: BigInt(dto.gracePeriodSecs),
-      lazerContract,
-      feedId,
-      baseFeeBps: dto.baseFeeBps,
-      minFeeBps: dto.minFeeBps,
-      treasury,
-      initialLiquidityStroops: BigInt(dto.initialLiquidityStroops),
-      collateralAsset: nativeXlmSac,
-      reflectorContract,
-      reflectorAsset: this.config.get<string>('reflectorAsset')!,
-      reflectorMaxStalenessSecs: BigInt(this.config.get<string>('reflectorMaxStalenessSecs')!),
-      reflectorToleranceBps: this.config.get<number>('reflectorToleranceBps')!,
-    });
-
-    const watched = this.markets.watch({
-      contractId,
-      strikePriceCents: dto.strikePriceCents,
-      expiry: dto.expiry,
-      gracePeriodSecs: dto.gracePeriodSecs,
-      feedId,
-    });
-
-    this.activity.recordAdminAction({
-      action: 'create',
-      targetContractId: contractId,
-      paramsJson: JSON.stringify(dto),
-      result: 'ok',
-    });
-
-    return { ...watched, initTxHash };
-  }
-
-  @Post('factory/run')
-  @UseGuards(AdminGuard)
-  @H
+/* … truncated 1710 chars — edit only what you need near the top … */

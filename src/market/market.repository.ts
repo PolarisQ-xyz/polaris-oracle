@@ -7,6 +7,13 @@ import { runMigrations } from './schema-migrations';
 
 export { MARKETS_DB_PATH } from './database.provider';
 
+export interface PriceCheckpointRow {
+  id: number;
+  contractId: string;
+  priceCents: string;
+  recordedAt: number;
+}
+
 @Injectable()
 export class MarketRepository {
   constructor(@Inject(DATABASE) private readonly db: Database.Database) {
@@ -32,6 +39,13 @@ export class MarketRepository {
         at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS factory_runs_feed_id ON factory_runs (feed_id, at DESC);
+      CREATE TABLE IF NOT EXISTS price_checkpoints (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contract_id TEXT NOT NULL,
+        price_cents TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS price_checkpoints_contract_id ON price_checkpoints (contract_id, recorded_at DESC);
     `);
     runMigrations(this.db);
   }
@@ -97,6 +111,38 @@ export class MarketRepository {
       .prepare(`SELECT * FROM markets WHERE feed_id = ? ORDER BY created_at DESC`)
       .all(feedId) as MarketRow[];
     return rows.map(rowToMarket);
+  }
+
+  recordPriceCheckpoint(checkpoint: { contractId: string; priceCents: string; recordedAt?: number }): void {
+    this.db
+      .prepare(
+        `INSERT INTO price_checkpoints (contract_id, price_cents, recorded_at)
+         VALUES (@contractId, @priceCents, @recordedAt)`,
+      )
+      .run({
+        contractId: checkpoint.contractId,
+        priceCents: checkpoint.priceCents,
+        recordedAt: checkpoint.recordedAt ?? Date.now(),
+      });
+  }
+
+  getPriceCheckpoints(contractId: string, limit = 500): PriceCheckpointRow[] {
+    const cap = Math.min(limit, 5000);
+    const rows = this.db
+      .prepare(
+        `SELECT id, contract_id, price_cents, recorded_at
+         FROM price_checkpoints
+         WHERE contract_id = ?
+         ORDER BY recorded_at ASC
+         LIMIT ?`,
+      )
+      .all(contractId, cap) as any[];
+    return rows.map((row) => ({
+      id: row.id,
+      contractId: row.contract_id,
+      priceCents: row.price_cents,
+      recordedAt: row.recorded_at,
+    }));
   }
 
   recordFactoryRun(run: {
