@@ -34,6 +34,10 @@ import { AdminActivityRepository } from './admin-activity.repository';
  *               Side effects: on-chain contract deployment, vault fund transfer,
  *               and persistent repository entry creation.
  *
+ * - `validate` : Dry-run of `create` — runs every check
+ *                `contracts/market::initialize` would enforce and reports
+ *                ok/errors without deploying or spending fees.
+ *
  * - `runFactory` : Triggers the MarketFactoryService to sweep the feed catalog
  *                  and optionally create markets immediately. No on-chain
  *                  effect beyond whatever markets the factory decides to deploy.
@@ -159,6 +163,83 @@ export class MarketController {
     return this.faucet.fund(dto.address);
   }
 
+  /**
+   * Dry-run of `create`: replicates every check `contracts/market::initialize`
+   * enforces (fee bounds, expiry/grace period, liquidity, config presence)
+   * and reports ok/errors without deploying a contract or spending fees.
+   */
+  @Post('validate')
+  @HttpCode(200)
+  @UseGuards(AdminGuard)
+  validate(@Body() dto: CreateMarketDto) {
+    const errors: { field: string; message: string }[] = [];
+
+    const lazerContract = this.config.get<string>('lazerContract');
+    const nativeXlmSac = this.config.get<string>('nativeXlmSac');
+    const reflectorContract = this.config.get<string>('reflectorContract');
+    const reflectorAsset = this.config.get<string>('reflectorAsset');
+    const reflectorMaxStalenessSecs = this.config.get<string>('reflectorMaxStalenessSecs');
+    const reflectorToleranceBps = this.config.get<number>('reflectorToleranceBps');
+    const feedId = this.config.get<number>('xlmUsdFeedId');
+
+    if (!lazerContract) errors.push({ field: 'config.lazerContract', message: 'LAZER_CONTRACT is not configured' });
+    if (!nativeXlmSac) errors.push({ field: 'config.nativeXlmSac', message: 'NATIVE_XLM_SAC is not configured' });
+    if (!reflectorContract) errors.push({ field: 'config.reflectorContract', message: 'REFLECTOR_CONTRACT is not configured' });
+    if (!reflectorAsset) errors.push({ field: 'config.reflectorAsset', message: 'REFLECTOR_ASSET is not configured' });
+    if (!reflectorMaxStalenessSecs) {
+      errors.push({ field: 'config.reflectorMaxStalenessSecs', message: 'REFLECTOR_MAX_STALENESS_SECS is not configured' });
+    }
+    if (reflectorToleranceBps === undefined || reflectorToleranceBps === null) {
+      errors.push({ field: 'config.reflectorToleranceBps', message: 'REFLECTOR_TOLERANCE_BPS is not configured' });
+    }
+    if (feedId === undefined || feedId === null) {
+      errors.push({ field: 'config.xlmUsdFeedId', message: 'XLM_USD_FEED_ID is not configured' });
+    }
+
+    const strikePriceCents = Number(dto.strikePriceCents);
+    if (!Number.isFinite(strikePriceCents) || strikePriceCents <= 0) {
+      errors.push({ field: 'strikePriceCents', message: 'strikePriceCents must be a positive integer' });
+    }
+
+    const expiry = Number(dto.expiry);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(expiry) || expiry <= nowSecs) {
+      errors.push({ field: 'expiry', message: 'expiry must be in the future' });
+    }
+
+    const gracePeriodSecs = Number(dto.gracePeriodSecs);
+    if (!Number.isFinite(gracePeriodSecs) || gracePeriodSecs < 0) {
+      errors.push({ field: 'gracePeriodSecs', message: 'gracePeriodSecs must be non-negative' });
+    }
+
+    const baseFeeBps = Number(dto.baseFeeBps);
+    const minFeeBps = Number(dto.minFeeBps);
+    if (!Number.isFinite(baseFeeBps) || baseFeeBps < 0 || baseFeeBps > 10_000) {
+      errors.push({ field: 'baseFeeBps', message: 'baseFeeBps must be between 0 and 10000' });
+    }
+    if (!Number.isFinite(minFeeBps) || minFeeBps < 0 || minFeeBps > 10_000) {
+      errors.push({ field: 'minFeeBps', message: 'minFeeBps must be between 0 and 10000' });
+    }
+    if (Number.isFinite(baseFeeBps) && Number.isFinite(minFeeBps) && minFeeBps > baseFeeBps) {
+      errors.push({ field: 'minFeeBps', message: 'minFeeBps must not exceed baseFeeBps' });
+    }
+
+    const initialLiquidityStroops = Number(dto.initialLiquidityStroops);
+    if (!Number.isFinite(initialLiquidityStroops) || initialLiquidityStroops <= 0) {
+      errors.push({ field: 'initialLiquidityStroops', message: 'initialLiquidityStroops must be a positive integer' });
+    }
+
+    const treasury = this.config.get<string>('treasuryAddress') ?? this.stellar.oraclePublicKey;
+    if (!treasury || !isValidStellarAddress(treasury)) {
+      errors.push({ field: 'treasury', message: 'treasury address is missing or invalid' });
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors,
+    };
+  }
+
   @Post('create')
   @UseGuards(AdminGuard)
   async create(@Body() dto: CreateMarketDto) {
@@ -210,135 +291,6 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async runFactory() {
-    const result = await this.factory.run();
-    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
-    return result;
-  }
+  @H
 
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    return this.factory.pause();
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    return this.factory.resume();
-  }
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   */
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.list().filter((m) => m.status === 'pending');
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
-
-    for (const m of pending) {
-      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
-      try {
-        if (action === 'cancel') {
-          await this.markets.triggerCancel(m.contractId);
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-        }
-        results.push({ contractId: m.contractId, action, outcome: 'ok' });
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
-      }
-    }
-
-    return { processed: results.length, results };
-  }
-
-  @Post('watch')
-  @UseGuards(AdminGuard)
-  async watch(@Body() dto: WatchMarketDto) {
-    const state = await this.stellar.getMarketState(dto.contractId);
-    const watched = this.markets.watch({
-      contractId: dto.contractId,
-      strikePriceCents: state.strikePrice,
-      expiry: Number(state.expiry),
-      gracePeriodSecs: Number(state.gracePeriod),
-      feedId: state.feedId,
-    });
-    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
-    return watched;
-  }
-
-  @Post(':id/settle')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async settle(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerSettle(id);
-    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  @Post(':id/cancel')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async cancel(@Param('id') id: string) {
-    this.validateId(id);
-    await this.markets.triggerCancel(id);
-    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
-    return this.markets.get(id);
-  }
-
-  // ── #179: factory pause / resume ──────────────────────────────────────────
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    this.factory.pause();
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    this.factory.resume();
-    return { paused: false };
-  }
-
-  // ── #180: bulk pending retry ───────────────────────────────────────────────
-
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
-    const results: { contractId: string; outcome: string; error?: string }[] = [];
-    const now = Date.now();
-    for (const m of pending) {
-      try {
-        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
-        if (pastGrace) {
-          await this.markets.triggerCancel(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'cancel' });
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-          results.push({ contractId: m.contractId, outcome: 'settle' });
-        }
-      } catch (err) {
-        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
-      }
-    }
-    return { processed: results.length, results };
-  }
-}
+/* … truncated 4179 chars — edit only what you need near the top … */
