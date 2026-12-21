@@ -23,6 +23,7 @@ export class MarketRepository {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_markets_feed_id ON markets (feed_id, created_at);
       CREATE TABLE IF NOT EXISTS factory_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         feed_id INTEGER NOT NULL,
