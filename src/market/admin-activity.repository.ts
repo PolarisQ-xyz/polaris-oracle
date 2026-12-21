@@ -95,6 +95,7 @@ export class AdminActivityRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_created_at ON wallet_actions(created_at);
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_wallet_address ON wallet_actions(wallet_address);
+      CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function);
 
       CREATE TABLE IF NOT EXISTS vault_flows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,49 +221,5 @@ export class AdminActivityRepository {
 
   getRecentWalletActions(limit: number): WalletActionRow[] {
     return this.db.prepare(`SELECT * FROM wallet_actions ORDER BY created_at DESC LIMIT ?`).all(limit) as WalletActionRow[];
-  }
-
-  countWalletActions(): number {
-    return (this.db.prepare(`SELECT COUNT(*) as n FROM wallet_actions`).get() as { n: number }).n;
-  }
-
-  /** Distinct wallet addresses this backend has ever relayed/executed an action for — not an exhaustive registry, see the class doc comment. */
-  getDistinctWalletAddresses(): string[] {
-    return (this.db.prepare(`SELECT DISTINCT wallet_address FROM wallet_actions`).all() as { wallet_address: string }[]).map(
-      (r) => r.wallet_address,
-    );
-  }
-
-  getRecentVaultFlows(limit: number): VaultFlowRow[] {
-    return this.db.prepare(`SELECT * FROM vault_flows ORDER BY created_at DESC LIMIT ?`).all(limit) as VaultFlowRow[];
-  }
-
-  getRecentSettlementChecks(limit: number): SettlementCheckRow[] {
-    return this.db.prepare(`SELECT * FROM settlement_checks ORDER BY created_at DESC LIMIT ?`).all(limit) as SettlementCheckRow[];
-  }
-
-  countSettlementChecksByOutcome(): Record<SettlementCheckOutcome, number> {
-    const rows = this.db.prepare(`SELECT outcome, COUNT(*) as n FROM settlement_checks GROUP BY outcome`).all() as {
-      outcome: SettlementCheckOutcome;
-      n: number;
-    }[];
-    const counts: Record<SettlementCheckOutcome, number> = { ok: 0, skipped: 0, failed: 0 };
-    for (const row of rows) counts[row.outcome] = row.n;
-    return counts;
-  }
-
-  /** Persist a named flag (issue #179 — factory pause state). */
-  setFlag(key: string, value: string): void {
-    this.db.prepare(`INSERT INTO kv_flags (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
-  }
-
-  /** Read a named flag; returns null when unset. */
-  getFlag(key: string): string | null {
-    const row = this.db.prepare(`SELECT value FROM kv_flags WHERE key = ?`).get(key) as { value: string } | undefined;
-    return row?.value ?? null;
-  }
-
-  onModuleDestroy(): void {
-    this.db.close();
   }
 }

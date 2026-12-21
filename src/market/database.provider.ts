@@ -39,6 +39,9 @@ export function ensureMarketIndexes(db: Database.Database): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_markets_feed_id ON markets(feed_id, created_at)',
   );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function)',
+  );
 }
 
 /** Closes the shared handle once at shutdown (repositories no longer own it). */
