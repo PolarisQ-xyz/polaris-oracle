@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { StellarService } from './stellar.service';
 import {
   BASE_FEE,
@@ -79,7 +80,10 @@ export class AuthRelayService {
    */
   private readonly accountLock: AsyncLock;
 
-  constructor(private readonly stellar: StellarService) {
+  constructor(
+    private readonly stellar: StellarService,
+    private readonly config: ConfigService,
+  ) {
     this.server = stellar.server;
     this.networkPassphrase = stellar.networkPassphrase;
     this.accountLock = stellar.accountLock;
@@ -184,71 +188,6 @@ export class AuthRelayService {
     validUntilLedgerSeq: number,
     assertion: WebAuthnAssertion,
     contractKind?: ContractKind,
-  ): Promise<{ txHash: string; walletAddress: string }> {
-    const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
-    const info = inspectAuthEntry(unsignedEntry);
-    const walletAddress = info.address;
+  ): Promise<{ txHash: string;
 
-    const signedEntry = authorizeEntry(
-      unsignedEntry,
-      validUntilLedgerSeq,
-      this.networkPassphrase,
-      {
-        signAuthEntry: async () => ({
-          signature: Buffer.from(assertion.signatureHex, 'hex'),
-          publicKey: Buffer.alloc(0),
-        }),
-      },
-    );
-
-    const scArgs = buildSponsoredCallArgs(specFor(contractKind), functionName, walletAddress, wireArgs);
-    const op = new Contract(contractId).call(functionName, ...scArgs);
-    op.body().invokeContract().auth = [signedEntry];
-
-    const sendRes = await this.accountLock.run(async () => {
-      const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
-      const tx = new TransactionBuilder(sourceAccount, {
-        fee: await this.inclusionFee(),
-        networkPassphrase: this.networkPassphrase,
-      })
-        .addOperation(op)
-        .setTimeout(120)
-        .build();
-
-      const sim = await this.server.simulateTransaction(tx);
-      if (rpc.Api.isSimulationError(sim)) {
-        throw new BadRequestException(`simulation failed: ${sim.error}`);
-      }
-      if (!rpc.Api.isSimulationSuccess(sim)) {
-        throw new BadRequestException(`simulation did not succeed (status: ${(sim as { status?: string }).status ?? 'unknown'} — expected success, got restore?`);
-      }
-
-      const prepared = rpc.assembleTransaction(tx, sim).build();
-      prepared.sign(this.stellar.oracleKeypair);
-
-      return this.server.sendTransaction(prepared);
-    });
-
-    if (sendRes.status === 'ERROR') {
-      throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult ?? sendRes)}`);
-    }
-
-    const txHash = sendRes.hash;
-    await this.pollTransaction(txHash);
-
-    return { txHash, walletAddress };
-  }
-
-  private async pollTransaction(txHash: string): Promise<void> {
-    const deadline = Date.now() + 60_000;
-    while (Date.now() < deadline) {
-      const res = await this.server.getTransaction(txHash);
-      if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
-      if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
-        throw new BadRequestException(`transaction ${txHash} failed on-chain`);
-      }
-      await new Promise((r) => setTimeout(r, 1_000));
-    }
-    throw new BadRequestException(`transaction ${txHash} not confirmed within timeout`);
-  }
-}
+/* … truncated 2536 chars — edit only what you need near the top … */
