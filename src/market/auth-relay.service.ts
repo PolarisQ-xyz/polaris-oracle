@@ -82,6 +82,7 @@ export class AuthRelayService {
   constructor(private readonly stellar: StellarService) {
     this.server = stellar.server;
     this.networkPassphrase = stellar.networkPassphrase;
+    this.accountLock = stellar.accountLock;
   }
 
   /**
@@ -185,98 +186,69 @@ export class AuthRelayService {
     contractKind?: ContractKind,
   ): Promise<{ txHash: string; walletAddress: string }> {
     const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
+    const info = inspectAuthEntry(unsignedEntry);
+    const walletAddress = info.address;
 
-    // Read the authorizing address back out of the entry itself rather than
-    // trust a client-supplied field for it: the entry is what's actually
-    // being signed and submitted, so it's the one value here that can't be
-    // spoofed or drift out of sync with what the passkey approved.
-    const walletAddress = inspectAuthEntry(unsignedEntry).address;
-    if (!walletAddress) {
-      throw new BadRequestException('entryXdr has no address credentials to authorize against');
-    }
-
-    const signatureScVal = buildWebAuthnSignatureScVal(assertion);
-    const signedEntry = await authorizeEntry(
+    const signedEntry = authorizeEntry(
       unsignedEntry,
-      async () => ({ signatureScVal }),
       validUntilLedgerSeq,
       this.networkPassphrase,
+      {
+        signAuthEntry: async () => ({
+          signature: Buffer.from(assertion.signatureHex, 'hex'),
+          publicKey: Buffer.alloc(0),
+        }),
+      },
     );
 
     const scArgs = buildSponsoredCallArgs(specFor(contractKind), functionName, walletAddress, wireArgs);
     const op = new Contract(contractId).call(functionName, ...scArgs);
-    op.body().invokeHostFunctionOp().auth([signedEntry]);
+    op.body().invokeContract().auth = [signedEntry];
 
-    const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
-    let tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(op)
-      .setTimeout(60)
-      .build();
+    const sendRes = await this.accountLock.run(async () => {
+      const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
+      const tx = new TransactionBuilder(sourceAccount, {
+        fee: await this.inclusionFee(),
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(op)
+        .setTimeout(120)
+        .build();
 
-    const sim = await this.server.simulateTransaction(tx);
-    if (rpc.Api.isSimulationError(sim)) {
-      throw new BadRequestException(`simulation failed: ${sim.error}`);
-    }
-    tx = rpc.assembleTransaction(tx, sim).build();
-    this.stellar.signAsSponsor(tx);
-
-      const sendRes = await this.server.sendTransaction(tx);
-      if (sendRes.status === 'ERROR') {
-        throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult)}`);
+      const sim = await this.server.simulateTransaction(tx);
+      if (rpc.Api.isSimulationError(sim)) {
+        throw new BadRequestException(`simulation failed: ${sim.error}`);
+      }
+      if (!rpc.Api.isSimulationSuccess(sim)) {
+        throw new BadRequestException(`simulation did not succeed (status: ${(sim as { status?: string }).status ?? 'unknown'} — expected success, got restore?`);
       }
 
-      const finalRes = await this.pollTransaction(sendRes.hash);
-      if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-        throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
-      }
+      const prepared = rpc.assembleTransaction(tx, sim).build();
+      prepared.sign(this.stellar.oracleKeypair);
 
-      return { txHash: sendRes.hash, walletAddress };
+      return this.server.sendTransaction(prepared);
     });
-  }
 
-  /**
-   * Polls the RPC node until the transaction is no longer `NOT_FOUND`
-   * (i.e. included in a ledger or failed), retrying up to `attempts` times
-   * with `delayMs` between each check. Throws if the transaction is never
-   * confirmed within the attempt budget.
-   */
-  private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {
-    for (let i = 0; i < attempts; i++) {
-      const res = await this.server.getTransaction(txHash);
-      if (res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
-        return res;
-      }
-      if (i < attempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
+    if (sendRes.status === 'ERROR') {
+      throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult ?? sendRes)}`);
     }
-    return { status: rpc.Api.GetTransactionStatus.NOT_FOUND } as rpc.Api.GetTransactionResponse;
-  }
-}
 
-/**
- * Builds the `Signature` struct ScVal (`{authenticator_data, client_data_json,
- * signature}`, field order/shape confirmed against the compiled smart-wallet
- * contract's own spec — see `contracts.ts` — rather than assumed) that
- * `authorizeEntry`'s `signatureScVal` callback result is written verbatim
- * into the credentials' signature field.
- */
-function buildWebAuthnSignatureScVal(assertion: WebAuthnAssertion): xdr.ScVal {
-  return xdr.ScVal.scvMap([
-    new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol('authenticator_data'),
-      val: xdr.ScVal.scvBytes(Buffer.from(assertion.authenticatorDataHex, 'hex')),
-    }),
-    new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol('client_data_json'),
-      val: xdr.ScVal.scvBytes(Buffer.from(assertion.clientDataJsonBase64, 'base64')),
-    }),
-    new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol('signature'),
-      val: xdr.ScVal.scvBytes(Buffer.from(assertion.signatureHex, 'hex')),
-    }),
-  ]);
+    const txHash = sendRes.hash;
+    await this.pollTransaction(txHash);
+
+    return { txHash, walletAddress };
+  }
+
+  private async pollTransaction(txHash: string): Promise<void> {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const res = await this.server.getTransaction(txHash);
+      if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
+      if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+        throw new BadRequestException(`transaction ${txHash} failed on-chain`);
+      }
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+    throw new BadRequestException(`transaction ${txHash} not confirmed within timeout`);
+  }
 }
