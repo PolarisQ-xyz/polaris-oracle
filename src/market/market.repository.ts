@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import Database from 'better-sqlite3';
+import { randomUUID } from 'crypto';
 import { DATABASE } from './database.provider';
 import type { MarketRow } from './market-row.types';
 import type { WatchedMarket } from './market.types';
@@ -20,6 +21,7 @@ export class MarketRepository {
         status TEXT NOT NULL,
         last_error TEXT,
         settle_tx_hash TEXT,
+        series_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -34,13 +36,21 @@ export class MarketRepository {
       CREATE INDEX IF NOT EXISTS factory_runs_feed_id ON factory_runs (feed_id, at DESC);
     `);
     runMigrations(this.db);
+    const columns = this.db.prepare(`PRAGMA table_info(markets)`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === 'series_id')) {
+      this.db.exec(`ALTER TABLE markets ADD COLUMN series_id TEXT`);
+    }
   }
 
   upsert(m: WatchedMarket): void {
+    const existing = this.db
+      .prepare(`SELECT series_id FROM markets WHERE contract_id = ?`)
+      .get(m.contractId) as { series_id: string | null } | undefined;
+    const seriesId = m.seriesId ?? existing?.series_id ?? randomUUID();
     this.db
       .prepare(
-        `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, created_at, updated_at)
-         VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, @lastError, @settleTxHash, @createdAt, @updatedAt)
+        `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, series_id, created_at, updated_at)
+         VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, @lastError, @settleTxHash, @seriesId, @createdAt, @updatedAt)
          ON CONFLICT(contract_id) DO UPDATE SET
            strike_price_cents = excluded.strike_price_cents,
            expiry = excluded.expiry,
@@ -49,12 +59,14 @@ export class MarketRepository {
            status = excluded.status,
            last_error = excluded.last_error,
            settle_tx_hash = excluded.settle_tx_hash,
+           series_id = COALESCE(markets.series_id, excluded.series_id),
            updated_at = excluded.updated_at`,
       )
       .run({
         ...m,
         lastError: m.lastError ?? null,
         settleTxHash: m.settleTxHash ?? null,
+        seriesId,
       });
   }
 
@@ -78,8 +90,8 @@ export class MarketRepository {
   ): { inserted: number; updated: number } {
     const now = Date.now();
     const stmt = this.db.prepare(
-      `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, created_at, updated_at)
-       VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, NULL, NULL, @now, @now)
+      `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, series_id, created_at, updated_at)
+       VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, NULL, NULL, @seriesId, @now, @now)
        ON CONFLICT(contract_id) DO UPDATE SET
          strike_price_cents = excluded.strike_price_cents,
          expiry = excluded.expiry,
@@ -95,7 +107,7 @@ export class MarketRepository {
     const run = this.db.transaction((rows: typeof entries) => {
       for (const entry of rows) {
         const existed = existsStmt.get(entry.contractId) !== undefined;
-        stmt.run({ ...entry, now });
+        stmt.run({ ...entry, now, seriesId: randomUUID() });
         if (existed) {
           updated += 1;
         } else {
@@ -205,6 +217,7 @@ function rowToMarket(row: MarketRow): WatchedMarket {
     status: row.status,
     lastError: row.last_error ?? undefined,
     settleTxHash: row.settle_tx_hash ?? undefined,
+    seriesId: row.series_id ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
