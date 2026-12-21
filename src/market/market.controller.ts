@@ -36,8 +36,23 @@ interface PriceCheckpoint {
   recordedAt: string;
 }
 
+type TradeEventType = 'buy' | 'sell' | 'split' | 'merge' | 'transfer';
+
+interface TradeEvent {
+  id: string;
+  marketId: string;
+  type: TradeEventType;
+  ledger: number;
+  txHash: string;
+  actor?: string;
+  amount?: string;
+  priceCents?: number;
+  recordedAt: string;
+}
+
 const UPTIME_WINDOW_MS = 24 * 60 * 60 * 1000;
 const UPTIME_MAX_SAMPLES = 288;
+const TRADE_EVENT_TYPES: TradeEventType[] = ['buy', 'sell', 'split', 'merge', 'transfer'];
 
 @Controller('markets')
 /**
@@ -71,6 +86,7 @@ const UPTIME_MAX_SAMPLES = 288;
 export class MarketController {
   private readonly uptimeSamples: UptimeSample[] = [];
   private readonly priceCheckpoints: Map<string, PriceCheckpoint[]> = new Map();
+  private readonly tradeEvents: Map<string, TradeEvent[]> = new Map();
 
   constructor(
     private readonly markets: MarketService,
@@ -106,6 +122,22 @@ export class MarketController {
     const history = this.priceCheckpoints.get(id) ?? [];
     history.push(entry);
     this.priceCheckpoints.set(id, history);
+    return entry;
+  }
+
+  /**
+   * Records an individual trade event emitted by a market contract so it can
+   * be surfaced through the paginated `GET /markets/:id/trades` history.
+   */
+  private recordTradeEvent(event: Omit<TradeEvent, 'id' | 'recordedAt'>) {
+    const entry: TradeEvent = {
+      ...event,
+      id: `${event.txHash}:${event.ledger}:${event.type}`,
+      recordedAt: new Date().toISOString(),
+    };
+    const history = this.tradeEvents.get(event.marketId) ?? [];
+    history.push(entry);
+    this.tradeEvents.set(event.marketId, history);
     return entry;
   }
 
@@ -200,6 +232,60 @@ export class MarketController {
   }
 
   /**
+   * Paginated event history for a market: individual buy/sell/split/merge/
+   * transfer events indexed from the contract's emitted events, newest first.
+   * Supports `limit` (1–500, default 50), `before` (cursor = event id) and
+   * optional `type` filtering.
+   */
+  @Get(':id/trades')
+  trades(
+    @Param('id') id: string,
+    @Query('limit') limitParam?: string,
+    @Query('before') before?: string,
+    @Query('type') typeParam?: string,
+  ) {
+    this.validateId(id);
+
+    const limit = limitParam !== undefined ? Number(limitParam) : 50;
+    if (Number.isNaN(limit) || limit < 1 || limit > 500) {
+      throw new BadRequestException('limit must be a number between 1 and 500');
+    }
+
+    let types: TradeEventType[] | undefined;
+    if (typeParam !== undefined) {
+      types = typeParam.split(',').map((t) => t.trim()) as TradeEventType[];
+      const invalid = types.filter((t) => !TRADE_EVENT_TYPES.includes(t));
+      if (invalid.length > 0) {
+        throw new BadRequestException(
+          `type must be one of ${TRADE_EVENT_TYPES.join(', ')}`,
+        );
+      }
+    }
+
+    const all = [...(this.tradeEvents.get(id) ?? [])].reverse();
+    const filtered = types ? all.filter((e) => types!.includes(e.type)) : all;
+
+    let start = 0;
+    if (before !== undefined) {
+      const idx = filtered.findIndex((e) => e.id === before);
+      if (idx === -1) throw new BadRequestException('before cursor not found');
+      start = idx + 1;
+    }
+
+    const page = filtered.slice(start, start + limit);
+    const hasMore = start + limit < filtered.length;
+    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1].id : null;
+
+    return {
+      marketId: id,
+      events: page,
+      limit,
+      nextCursor,
+      hasMore,
+    };
+  }
+
+  /**
    * `yesBpsChange` is the real thing the frontend's ticker "Chg" column
    * shows — computed against `OddsSnapshotService`'s recorded history, not
    * fabricated. `null` (not `0`) when no snapshot exists far enough back
@@ -220,45 +306,4 @@ export class MarketController {
   }
 
   /**
-   * Time series of recorded price checkpoints for a market, suitable for
-   * charting. Each entry mirrors the result of a `record_price_checkpoint`
-   * call (price + timestamp) without altering the on-chain current-value
-   * fields or the AMM odds snapshot history.
-   */
-  @Get(':id/price-history')
-  priceHistory(@Param('id') id: string, @Query('limit') limitParam?: string) {
-    this.validateId(id);
-    const limit = limitParam !== undefined ? Number(limitParam) : 500;
-    if (Number.isNaN(limit) || limit < 1 || limit > 5000) {
-      throw new BadRequestException('limit must be a number between 1 and 5000');
-    }
-    const history = this.priceCheckpoints.get(id) ?? [];
-    const points = history.slice(-limit);
-    return {
-      marketId: id,
-      count: points.length,
-      checkpoints: points.map((p) => ({ priceCents: p.priceCents, recordedAt: p.recordedAt })),
-    };
-  }
-
-  @Get(':id/fee')
-  async fee(@Param('id') id: string) {
-    this.validateId(id);
-    return { feeBps: await this.stellar.getFee(id) };
-  }
-
-  @Post('faucet')
-  @HttpCode(200)
-  async fundFaucet(@Body() dto: FaucetDto) {
-    if (!this.faucet.tryConsume(dto.address)) {
-      throw new HttpException('faucet rate limit exceeded — try again in an hour', HttpStatus.TOO_MANY_REQUESTS);
-    }
-    return this.faucet.fund(dto.address);
-  }
-
-  @Post('create')
-  @UseGuards(AdminGuard)
-  async create(@Body() dto: CreateMarketDto) {
-    const lazerContract = this.config.get<string>('
-
-/* … truncated 1710 chars — edit only what you need near the top … */
+   * Time series of recorded price checkpoints for a market, suitable 
