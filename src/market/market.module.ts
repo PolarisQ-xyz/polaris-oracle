@@ -27,6 +27,7 @@ import { EmailAuthRepository } from './email-auth.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 import { databaseProviders } from './database.provider';
 import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sender';
+import { MarketDriftDetectorService } from './market-drift-detector.service';
 
 @Module({
   controllers: [MarketController, PerpetualController, PriceController, WalletController, EmailAuthController, AdminController, MetricsController],
@@ -50,6 +51,7 @@ import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sen
     EmailAuthRepository,
     AdminActivityRepository,
     TradeActivityRecorder,
+    MarketDriftDetectorService,
     ConsoleEmailSender,
     ResendEmailSender,
     {

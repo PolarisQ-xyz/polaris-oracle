@@ -5,6 +5,7 @@ export interface MarketRow {
   name: string;
   description: string | null;
   status: string;
+  lastError: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -22,4 +23,14 @@ export interface MarketWithFeedMetadata extends MarketRow {
     ticker: string;
     iconUrl: string | null;
   };
+}
+
+export interface MarketDriftReport {
+  marketId: string;
+  feedId: number;
+  cachedStatus: string;
+  onChainStatus: string;
+  cachedLastError: string | null;
+  onChainLastError: string | null;
+  detectedAt: Date;
 }
