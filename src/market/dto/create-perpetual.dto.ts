@@ -1,4 +1,4 @@
-import { IsInt, IsNumberString, Min } from 'class-validator';
+import { IsInt, IsNumberString, Matches, Max, Min } from 'class-validator';
 
 /** No `strikePriceCents`/`expiry`/`gracePeriodSecs` — none exist on `polaris-perpetual`. See `CreateMarketDto` for the fee/liquidity fields' shared meaning. */
 export class CreatePerpetualDto {
@@ -13,5 +13,6 @@ export class CreatePerpetualDto {
   minFeeBps!: number;
 
   @IsNumberString()
+  @Matches(/^[1-9]\d*$/, { message: 'initialLiquidityStroops must be a positive integer string' })
   initialLiquidityStroops!: string;
 }

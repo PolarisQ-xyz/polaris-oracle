@@ -1,4 +1,4 @@
-import { IsInt, IsNumberString, IsPositive, Min } from 'class-validator';
+import { IsInt, IsNumberString, IsPositive, Max, Min } from 'class-validator';
 
 export class CreateMarketDto {
   /** Strike price in whole US cents, e.g. 15000000 = $150,000.00. */
@@ -7,7 +7,7 @@ export class CreateMarketDto {
 
   /** Unix seconds. Must be in the future. */
   @IsInt()
-  @IsPositive()
+  @Min(Math.floor(Date.now() / 1000) + 1)
   expiry!: number;
 
   /** Seconds after expiry before permissionless cancel/refund opens. */
@@ -32,5 +32,6 @@ export class CreateMarketDto {
 
   /** Collateral pulled from the oracle keypair to seed the AMM pool, in stroops. */
   @IsNumberString()
+  @IsPositive()
   initialLiquidityStroops!: string;
 }
