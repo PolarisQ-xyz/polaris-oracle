@@ -153,3 +153,26 @@ describe('AdminController.feeRevenue', () => {
     expect(result.totalStroops).toBe('0');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #61 — CSV export on GET /admin/overview
+
+describe('AdminController.overview — CSV export', () => {
+  it('returns JSON when format is absent or not csv', async () => {
+    const ctrl = makeController();
+    const result = await ctrl.overview();
+    expect(result).not.toHaveProperty('csv');
+    expect(result).toHaveProperty('vaultBalanceStroops');
+  });
+
+  it('returns CSV with text/csv content type and attachment disposition when format=csv', async () => {
+    const ctrl = makeController();
+    const result = await ctrl.overview('csv');
+    expect(result).toMatchObject({
+      contentType: 'text/csv',
+      disposition: expect.stringContaining('attachment'),
+    });
+    expect(typeof result.body).toBe('string');
+    expect(result.body.split('\n')[0]).toContain('vaultBalanceStroops');
+  });
+});
