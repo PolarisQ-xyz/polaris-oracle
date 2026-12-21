@@ -58,6 +58,55 @@ export class MarketRepository {
       });
   }
 
+  /**
+   * Rebuild tracked-market rows from on-chain state after data loss.
+   *
+   * Only re-derivable fields (strike price, expiry, grace period, feed id,
+   * status) are written. Internal bookkeeping such as `last_error` and
+   * `settle_tx_hash` is intentionally left untouched on existing rows and
+   * left null on newly inserted rows.
+   */
+  resyncFromChain(
+    entries: {
+      contractId: string;
+      strikePriceCents: string;
+      expiry: number;
+      gracePeriodSecs: number;
+      feedId: number;
+      status: string;
+    }[],
+  ): { inserted: number; updated: number } {
+    const now = Date.now();
+    const stmt = this.db.prepare(
+      `INSERT INTO markets (contract_id, strike_price_cents, expiry, grace_period_secs, feed_id, status, last_error, settle_tx_hash, created_at, updated_at)
+       VALUES (@contractId, @strikePriceCents, @expiry, @gracePeriodSecs, @feedId, @status, NULL, NULL, @now, @now)
+       ON CONFLICT(contract_id) DO UPDATE SET
+         strike_price_cents = excluded.strike_price_cents,
+         expiry = excluded.expiry,
+         grace_period_secs = excluded.grace_period_secs,
+         feed_id = excluded.feed_id,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    );
+    const existsStmt = this.db.prepare(`SELECT 1 FROM markets WHERE contract_id = ?`);
+
+    let inserted = 0;
+    let updated = 0;
+    const run = this.db.transaction((rows: typeof entries) => {
+      for (const entry of rows) {
+        const existed = existsStmt.get(entry.contractId) !== undefined;
+        stmt.run({ ...entry, now });
+        if (existed) {
+          updated += 1;
+        } else {
+          inserted += 1;
+        }
+      }
+    });
+    run(entries);
+    return { inserted, updated };
+  }
+
   getAll(): WatchedMarket[] {
     const rows = this.db.prepare(`SELECT * FROM markets ORDER BY created_at DESC`).all() as MarketRow[];
     return rows.map(rowToMarket);

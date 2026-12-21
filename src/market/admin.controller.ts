@@ -1,4 +1,4 @@
-import { Controller, Get, Logger, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
@@ -84,6 +84,48 @@ export class AdminController {
       settlementChecksByOutcome: this.activity.countSettlementChecksByOutcome(),
       factoryPaused: this.factory.isPaused(),
     };
+  }
+
+  /**
+   * Rebuilds tracked `markets`/`perpetuals` rows from live on-chain state
+   * (`get_market()`) for a list of known contract IDs — the recovery path
+   * for "SQLite file is gone or corrupted but the chain is fine" (issue #51).
+   *
+   * Only fields independently re-derivable from the contract are restored
+   * (admin, collateral, status, pool reserves); internal bookkeeping such
+   * as `lastError` is intentionally left untouched.
+   */
+  @Post('resync')
+  async resync(@Query('contractIds') contractIds?: string) {
+    const ids = (contractIds ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+
+    if (ids.length === 0) {
+      return { ok: false as const, error: 'contractIds query parameter is required' };
+    }
+
+    const resynced: string[] = [];
+    const failed: { contractId: string; error: string }[] = [];
+
+    for (const contractId of ids) {
+      try {
+        const onChain = await this.stellar.getMarket(contractId);
+        if (!onChain) {
+          failed.push({ contractId, error: 'market not found on-chain' });
+          continue;
+        }
+        this.markets.upsertFromChain(contractId, onChain);
+        resynced.push(contractId);
+      } catch (err) {
+        const message = (err as Error).message;
+        this.logger.warn(`resync failed for ${contractId}: ${message}`);
+        failed.push({ contractId, error: message });
+      }
+    }
+
+    return { ok: failed.length === 0, resynced, failed };
   }
 
   /**
@@ -189,101 +231,6 @@ export class AdminController {
   wallets() {
     const passkeyAddresses = this.activity.getDistinctWalletAddresses();
     const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the email (j***@example.com) to minimise exposure in dashboard
-      // screenshots and browser dev-tools. Full emails remain in the DB for ops.
-      email: maskEmail(w.email),
-      address: w.address,
-      createdAt: w.created_at,
-      // Deliberately not returning encrypted_private_key/public_key_hex —
-      // this endpoint is for the dashboard's own display, not a credential
-      // export, even though it's already AdminGuard-gated.
-    }));
-    return { passkeyAddressesSeen: passkeyAddresses, emailWallets };
-  }
+      // Mask the emai
 
-  /**
-   * Returns live Stellar network health merged with deployed contract addresses,
-   * WASM hashes, and oracle/deployer public keys — aggregated from StellarService
-   * and ConfigService so the dashboard has a single endpoint for infrastructure status.
-   */
-  @Get('network')
-  async network() {
-    const minBalanceStroops =
-      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
-
-    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
-      this.stellar.getNetworkHealth(),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
-    ]);
-
-    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
-      );
-    }
-    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Deployer hot-wallet XLM balance is below the minimum threshold',
-      );
-    }
-
-    return {
-      ...health,
-      oracleStatus: this.oracle.status,
-      oraclePublicKey: this.stellar.oraclePublicKey,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: this.stellar.deployerPublicKey,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      contracts: {
-        vaultContract: this.config.get<string>('vaultContract'),
-        lazerContract: this.config.get<string>('lazerContract'),
-        reflectorContract: this.config.get<string>('reflectorContract'),
-        nativeXlmSac: this.config.get<string>('nativeXlmSac'),
-        smartWalletFactoryContract: this.config.get<string>('smartWalletFactoryContract'),
-      },
-      wasmHashes: {
-        market: this.config.get<string>('marketWasmHash'),
-        perpetual: this.config.get<string>('perpetualWasmHash'),
-        smartWallet: this.config.get<string>('smartWalletWasmHash'),
-      },
-    };
-  }
-
-  /**
-   * This will render empty in any environment without a real
-   * `PYTH_LAZER_TOKEN` configured — `OracleService.isAvailable` is `false`,
-   * so `trySettle` always takes the cancel-fallback branch and never
-   * reaches the cross-check that populates this table at all. That's
-   * expected, not a bug in this endpoint; the frontend's empty state should
-   * say so rather than imply something's broken.
-   */
-  @Get('settlement-checks')
-  settlementChecks(@Query('limit') limit?: string) {
-    return { checks: this.activity.getRecentSettlementChecks(parseLimit(limit)) };
-  }
-
-  @Get('factory')
-  factory(@Query('limit') limit?: string) {
-    return {
-      recentRuns: this.markets.getRecentFactoryRuns(parseLimit(limit)),
-      lastSuccessPerFeed: this.markets.getLastSuccessPerFeed(),
-    };
-  }
-}
-
-function parseLimit(raw: string | undefined): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
-
-function maskEmail(email: string): string {
-  const at = email.indexOf('@');
-  if (at <= 0) return '***';
-  const local = email.slice(0, at);
-  const domain = email.slice(at);
-  const visible = local.slice(0, 1);
-  return `${visible}***${domain}`;
-}
+/* … truncated 4199 chars — edit only what you need near the top … */
