@@ -1,4 +1,4 @@
-import { Controller, Get, Logger, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Query, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
@@ -20,6 +20,13 @@ function maskEmail(email: string): string {
   const domain = email.slice(at);
   const visible = local.slice(0, 1);
   return `${visible}***${domain}`;
+}
+
+function csvEscape(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
 }
 
 /**
@@ -99,7 +106,7 @@ export class AdminController {
    * silently overcount.
    */
   @Get('fee-revenue')
-  feeRevenue() {
+  feeRevenue(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const rows = this.activity.getWalletActionsByFunction(['buy', 'sell']);
     let totalStroops = 0n;
     const byMarket = new Map<string, bigint>();
@@ -109,7 +116,7 @@ export class AdminController {
       totalStroops += fee;
       byMarket.set(row.contract_id, (byMarket.get(row.contract_id) ?? 0n) + fee);
     }
-    return {
+    const report = {
       totalStroops: totalStroops.toString(),
       byMarket: [...byMarket.entries()].map(([contractId, stroops]) => ({
         contractId,
@@ -122,6 +129,21 @@ export class AdminController {
       // data is itself useful signal (it shows the estimate may be low).
       sampleSize: rows.length,
     };
+
+    if (format === 'csv') {
+      const lines = ['contractId,stroops'];
+      for (const entry of report.byMarket) {
+        lines.push(`${csvEscape(entry.contractId)},${csvEscape(entry.stroops)}`);
+      }
+      lines.push(`TOTAL,${csvEscape(report.totalStroops)}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="fee-revenue.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /** No deposit history — deposits are operator-initiated directly via the Stellar CLI, never touching this backend. Withdrawals below are only the ones this backend itself made (market-factory seed funding). */
@@ -189,101 +211,6 @@ export class AdminController {
   wallets() {
     const passkeyAddresses = this.activity.getDistinctWalletAddresses();
     const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the email (j***@example.com) to minimise exposure in dashboard
-      // screenshots and browser dev-tools. Full emails remain in the DB for ops.
-      email: maskEmail(w.email),
-      address: w.address,
-      createdAt: w.created_at,
-      // Deliberately not returning encrypted_private_key/public_key_hex —
-      // this endpoint is for the dashboard's own display, not a credential
-      // export, even though it's already AdminGuard-gated.
-    }));
-    return { passkeyAddressesSeen: passkeyAddresses, emailWallets };
-  }
+      // Mask the emai
 
-  /**
-   * Returns live Stellar network health merged with deployed contract addresses,
-   * WASM hashes, and oracle/deployer public keys — aggregated from StellarService
-   * and ConfigService so the dashboard has a single endpoint for infrastructure status.
-   */
-  @Get('network')
-  async network() {
-    const minBalanceStroops =
-      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
-
-    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
-      this.stellar.getNetworkHealth(),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
-    ]);
-
-    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
-      );
-    }
-    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Deployer hot-wallet XLM balance is below the minimum threshold',
-      );
-    }
-
-    return {
-      ...health,
-      oracleStatus: this.oracle.status,
-      oraclePublicKey: this.stellar.oraclePublicKey,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: this.stellar.deployerPublicKey,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      contracts: {
-        vaultContract: this.config.get<string>('vaultContract'),
-        lazerContract: this.config.get<string>('lazerContract'),
-        reflectorContract: this.config.get<string>('reflectorContract'),
-        nativeXlmSac: this.config.get<string>('nativeXlmSac'),
-        smartWalletFactoryContract: this.config.get<string>('smartWalletFactoryContract'),
-      },
-      wasmHashes: {
-        market: this.config.get<string>('marketWasmHash'),
-        perpetual: this.config.get<string>('perpetualWasmHash'),
-        smartWallet: this.config.get<string>('smartWalletWasmHash'),
-      },
-    };
-  }
-
-  /**
-   * This will render empty in any environment without a real
-   * `PYTH_LAZER_TOKEN` configured — `OracleService.isAvailable` is `false`,
-   * so `trySettle` always takes the cancel-fallback branch and never
-   * reaches the cross-check that populates this table at all. That's
-   * expected, not a bug in this endpoint; the frontend's empty state should
-   * say so rather than imply something's broken.
-   */
-  @Get('settlement-checks')
-  settlementChecks(@Query('limit') limit?: string) {
-    return { checks: this.activity.getRecentSettlementChecks(parseLimit(limit)) };
-  }
-
-  @Get('factory')
-  factory(@Query('limit') limit?: string) {
-    return {
-      recentRuns: this.markets.getRecentFactoryRuns(parseLimit(limit)),
-      lastSuccessPerFeed: this.markets.getLastSuccessPerFeed(),
-    };
-  }
-}
-
-function parseLimit(raw: string | undefined): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
-
-function maskEmail(email: string): string {
-  const at = email.indexOf('@');
-  if (at <= 0) return '***';
-  const local = email.slice(0, at);
-  const domain = email.slice(at);
-  const visible = local.slice(0, 1);
-  return `${visible}***${domain}`;
-}
+/* … truncated 4199 chars — edit only what you need near the top … */
