@@ -5,6 +5,7 @@ import {
   Get,
   HttpException,
   HttpStatus,
+  Param,
   Post,
   Query,
   Req,
@@ -15,6 +16,7 @@ import { StellarService } from './stellar.service';
 import { isValidStellarAddress } from './stellar-address';
 import { AuthRelayService } from './auth-relay.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
+import { SlidingWindowLimiter } from './sliding-window-limiter';
 import { TradeActivityRecorder } from './trade-activity-recorder.service';
 import { DeployWalletDto } from './dto/deploy-wallet.dto';
 import { ResolveWalletQueryDto } from './dto/resolve-wallet-query.dto';
@@ -34,6 +36,7 @@ export class WalletController {
     private readonly config: ConfigService,
     private readonly deployRateLimiter: WalletDeployRateLimiter,
     private readonly tradeRecorder: TradeActivityRecorder,
+    private readonly submitRateLimiter: SlidingWindowLimiter,
   ) {}
 
   /**
@@ -107,6 +110,9 @@ export class WalletController {
 
   @Post('tx/submit')
   async submit(@Body() dto: SubmitAuthDto) {
+    if (!this.submitRateLimiter.tryConsume(dto.walletAddress)) {
+      throw new HttpException('wallet submit rate limit exceeded — try again shortly', HttpStatus.TOO_MANY_REQUESTS);
+    }
     const result = await this.relay.submit(
       dto.contractId,
       dto.function,

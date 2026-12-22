@@ -1,4 +1,8 @@
-import { DEFAULT_FEED_CATALOG, parseFeedCatalog } from './configuration';
+import {
+  DEFAULT_FEED_CATALOG,
+  parseEmailProvider,
+  parseFeedCatalog,
+} from './configuration';
 
 describe('parseFeedCatalog', () => {
   let warnSpy: jest.SpyInstance;
@@ -54,5 +58,27 @@ describe('parseFeedCatalog', () => {
 
     expect(result).toEqual(DEFAULT_FEED_CATALOG);
     expect(warnSpy).toHaveBeenCalled();
+  });
+});
+
+describe('parseEmailProvider', () => {
+  it('defaults to console when EMAIL_PROVIDER is unset', () => {
+    expect(parseEmailProvider(undefined, undefined)).toBe('console');
+  });
+
+  it('normalises case and surrounding whitespace', () => {
+    expect(parseEmailProvider('Resend', 'test-api-key')).toBe('resend');
+    expect(parseEmailProvider('resend ', 'test-api-key')).toBe('resend');
+    expect(parseEmailProvider(' CONSOLE ', undefined)).toBe('console');
+  });
+
+  it('throws on an unknown provider and names the allowed values', () => {
+    expect(() => parseEmailProvider('sendgrid', undefined)).toThrow(/console/);
+    expect(() => parseEmailProvider('sendgrid', undefined)).toThrow(/resend/);
+  });
+
+  it('throws when resend is selected without RESEND_API_KEY', () => {
+    expect(() => parseEmailProvider('resend', undefined)).toThrow(/RESEND_API_KEY/);
+    expect(() => parseEmailProvider('resend', '   ')).toThrow(/RESEND_API_KEY/);
   });
 });

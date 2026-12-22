@@ -4,6 +4,8 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
+  HttpStatus,
   Post,
   Req,
   Res,
@@ -17,8 +19,11 @@ import { RequestEmailCodeDto } from './dto/request-email-code.dto';
 import { VerifyEmailCodeDto } from './dto/verify-email-code.dto';
 import { EmailTradeDto } from './dto/email-trade.dto';
 import { messageOf } from './email-auth.message';
+import { SlidingWindowLimiter } from './sliding-window-limiter';
 
 const SESSION_COOKIE = 'polaris_session';
+const EMAIL_TRADE_WINDOW_MS = 60_000;
+const DEFAULT_EMAIL_TRADE_MAX_PER_MINUTE = 10;
 
 /**
  * The email-login counterpart to `WalletController`'s passkey endpoints —
@@ -31,6 +36,8 @@ const SESSION_COOKIE = 'polaris_session';
  */
 @Controller('auth/email')
 export class EmailAuthController {
+  private readonly tradeLimiter = new SlidingWindowLimiter(EMAIL_TRADE_WINDOW_MS);
+
   constructor(
     private readonly emailAuth: EmailAuthService,
     private readonly config: ConfigService,
@@ -82,6 +89,14 @@ export class EmailAuthController {
     const session = this.emailAuth.verifySession(readCookie(req, SESSION_COOKIE));
     if (!session) {
       throw new UnauthorizedException('session not found or expired — sign in again before trading');
+    }
+    const maxPerMinute =
+      this.config.get<number>('emailTradeMaxPerMinute') ?? DEFAULT_EMAIL_TRADE_MAX_PER_MINUTE;
+    if (!this.tradeLimiter.tryConsume(session.email, maxPerMinute)) {
+      throw new HttpException(
+        'email trade rate limit exceeded — try again shortly',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
     }
     let result: { txHash: string; walletAddress: string; status: 'success' | 'pending' };
     try {

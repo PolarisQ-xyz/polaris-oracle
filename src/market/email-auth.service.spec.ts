@@ -197,3 +197,71 @@ describe('EmailAuthService.requestCode — resend cooldown', () => {
     expect(row.code_hash).not.toContain(code);
   });
 });
+
+describe('EmailAuthService — pre-canonicalization wallets (#299)', () => {
+  // Regression for: wallets created before email canonicalization was
+  // introduced are keyed by the raw address (e.g. jane.doe@gmail.com). A
+  // login as the canonical form (janedoe@gmail.com) must still find the
+  // original wallet instead of deploying and funding a brand-new one.
+  const legacyEmail = 'jane.doe@gmail.com';
+  const canonicalEmail = 'janedoe@gmail.com';
+
+  function setup() {
+    const wallets = new Map<string, any>();
+    wallets.set(legacyEmail, {
+      email: legacyEmail,
+      address: 'CORIGINALWALLET',
+      public_key_hex: 'ab',
+      encrypted_private_key: 'ciphertext',
+      created_at: Date.now(),
+    });
+    const repo = {
+      getCode: jest.fn(),
+      saveCode: jest.fn(),
+      deleteCode: jest.fn(),
+      incrementAttempts: jest.fn(),
+      getWallet: jest.fn((e: string) => wallets.get(e)),
+      saveWallet: jest.fn((row: any) => wallets.set(row.email, row)),
+      countRecentKeyExports: jest.fn().mockReturnValue(0),
+      recordKeyExport: jest.fn(),
+    };
+    const stellar = { deployWallet: jest.fn().mockResolvedValue('CNEWWALLETADDRESS') };
+    const faucet = { tryConsume: jest.fn().mockReturnValue(true), fund: jest.fn() };
+    const sender = { send: jest.fn() };
+    const svc = new EmailAuthService(config(), repo as any, stellar as any, {} as any, faucet as any, sender as any);
+    return { svc, repo, wallets, stellar, faucet };
+  }
+
+  it('finds the original wallet when verifying with the canonical email', async () => {
+    const { svc, repo, stellar, faucet } = setup();
+    const code = '123456';
+    repo.getCode.mockReturnValue({
+      email: canonicalEmail,
+      code_hash: createHash('sha256').update(code).digest('hex'),
+      expires_at: Date.now() + 10_000,
+      attempts: 0,
+      created_at: Date.now(),
+    });
+
+    const result = await svc.verifyCode(canonicalEmail, code);
+
+    expect(result.address).toBe('CORIGINALWALLET');
+    expect(stellar.deployWallet).not.toHaveBeenCalled();
+    expect(faucet.fund).not.toHaveBeenCalled();
+  });
+
+  it('uses the canonical email for exportPrivateKey lookup, rate-limit and audit', async () => {
+    const { svc, repo } = setup();
+    const session = jwt.sign(
+      { email: legacyEmail, address: 'CORIGINALWALLET' },
+      'test-session-secret',
+      { expiresIn: 3600 },
+    );
+
+    await svc.exportPrivateKey(session);
+
+    expect(repo.getWallet).toHaveBeenCalledWith(canonicalEmail);
+    expect(repo.countRecentKeyExports).toHaveBeenCalledWith(canonicalEmail, expect.any(Number));
+    expect(repo.recordKeyExport).toHaveBeenCalledWith(canonicalEmail, expect.any(String));
+  });
+});

@@ -38,13 +38,24 @@ export interface AppConfig {
   /** Extra ms of buffer after market expiry before attempting settlement — absorbs ledger-close lag (`LEDGER_LAG_BUFFER_MS`, default 8 000). */
   ledgerLagBufferMs: number;
   emailWalletEncKeyHex: string;
+  /**
+   * Key ring for custodial wallet encryption, parsed from `EMAIL_WALLET_ENC_KEYS`
+   * (`kid=hex,kid2=hex2`). Empty when only the legacy single
+   * `EMAIL_WALLET_ENC_KEY` is configured — see `email-crypto.ts`.
+   */
+  emailWalletEncKeys: Record<string, string>;
+  /** Which key id in `emailWalletEncKeys` new ciphertexts are written under (`EMAIL_WALLET_ENC_KEY_ACTIVE`). */
+  emailWalletEncKeyActive: string | undefined;
   sessionJwtSecret: string;
   sessionTtlSecs: number;
   /** Derived from NODE_ENV=production by default, overridable for ops flexibility. See email-auth.controller.ts's cookieOptions(). */
   cookieSecure: boolean;
   cookieSameSite: 'none' | 'lax';
-  emailProvider: string;
+  /** Normalised (`trim().toLowerCase()`) and validated against `['console', 'resend']` at boot. */
+  emailProvider: 'console' | 'resend';
   resendApiKey: string | undefined;
+  /** Per-session/per-wallet limit on POST /auth/email/trade and POST /wallets/tx/submit (`EMAIL_TRADE_MAX_PER_MINUTE`, default 10). */
+  emailTradeMaxPerMinute: number;
   emailFrom: string;
   emailCodeTtlSecs: number;
   emailCodeMaxAttempts: number;
@@ -192,6 +203,52 @@ function requireNumber(
 
 const HEX_32_BYTES = /^[0-9a-fA-F]{64}$/;
 
+const ALLOWED_EMAIL_PROVIDERS = ['console', 'resend'] as const;
+
+/**
+ * Normalises and validates `EMAIL_PROVIDER`. An unrecognised value used to
+ * silently fall back to the console sender (which only logs the OTP), so a
+ * typo in production meant nobody ever received a login email. Fail at boot
+ * instead, naming the allowed values.
+ */
+function parseEmailProvider(raw: string | undefined): 'console' | 'resend' {
+  const normalised = (raw ?? 'console').trim().toLowerCase();
+  if (!(ALLOWED_EMAIL_PROVIDERS as readonly string[]).includes(normalised)) {
+    throw new Error(
+      `[config] EMAIL_PROVIDER must be one of ${ALLOWED_EMAIL_PROVIDERS.join(', ')}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return normalised as 'console' | 'resend';
+}
+
+/**
+ * Parses `EMAIL_WALLET_ENC_KEYS` (`kid=hex,kid2=hex2`) into a key ring. Each
+ * key must be 64 hex chars (32 bytes); a malformed entry throws at boot rather
+ * than surfacing as an opaque decrypt failure later.
+ */
+function parseEmailWalletEncKeys(raw: string | undefined): Record<string, string> {
+  const keys: Record<string, string> = {};
+  if (!raw) return keys;
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) {
+      throw new Error(`[config] EMAIL_WALLET_ENC_KEYS entry must be "kid=hex", got ${JSON.stringify(trimmed)}`);
+    }
+    const kid = trimmed.slice(0, eq).trim();
+    const hex = trimmed.slice(eq + 1).trim();
+    if (!kid) {
+      throw new Error(`[config] EMAIL_WALLET_ENC_KEYS entry is missing a key id: ${JSON.stringify(trimmed)}`);
+    }
+    if (keys[kid]) {
+      throw new Error(`[config] EMAIL_WALLET_ENC_KEYS has a duplicate key id ${JSON.stringify(kid)}`);
+    }
+    keys[kid] = requireHex32Bytes(`EMAIL_WALLET_ENC_KEYS[${kid}]`, hex);
+  }
+  return keys;
+}
+
 /**
  * `emailWalletEncKeyHex` is passed straight into
  * `Buffer.from(keyHex, 'hex')` in `email-crypto.ts`, which silently
@@ -301,6 +358,18 @@ export default (): AppConfig => {
     .map((o) => o.trim())
     .filter(Boolean);
   const emailWalletOrigin = process.env.EMAIL_WALLET_ORIGIN ?? 'http://localhost:3000';
+  const emailProvider = parseEmailProvider(process.env.EMAIL_PROVIDER);
+  const resendApiKey = process.env.RESEND_API_KEY;
+  if (emailProvider === 'resend' && !resendApiKey) {
+    throw new Error('[config] EMAIL_PROVIDER=resend requires RESEND_API_KEY to be set');
+  }
+  const emailWalletEncKeys = parseEmailWalletEncKeys(process.env.EMAIL_WALLET_ENC_KEYS);
+  const emailWalletEncKeyActive = process.env.EMAIL_WALLET_ENC_KEY_ACTIVE?.trim() || undefined;
+  if (emailWalletEncKeyActive && !emailWalletEncKeys[emailWalletEncKeyActive]) {
+    throw new Error(
+      `[config] EMAIL_WALLET_ENC_KEY_ACTIVE=${JSON.stringify(emailWalletEncKeyActive)} is not present in EMAIL_WALLET_ENC_KEYS`,
+    );
+  }
 
   assertProductionReady({
     emailWalletOrigin,
@@ -342,6 +411,8 @@ export default (): AppConfig => {
   emailWalletEncKeyHex: process.env.EMAIL_WALLET_ENC_KEY
     ? requireHex32Bytes('EMAIL_WALLET_ENC_KEY', process.env.EMAIL_WALLET_ENC_KEY)
     : devFallbackSecret('EMAIL_WALLET_ENC_KEY', 32),
+  emailWalletEncKeys,
+  emailWalletEncKeyActive,
   sessionJwtSecret: devFallbackSecret('SESSION_JWT_SECRET', 32),
   sessionTtlSecs: Number(process.env.SESSION_TTL_SECS ?? 60 * 60 * 24 * 30), // 30 days
   // Cross-site (frontend on a different domain, e.g. Vercel) cookies need
@@ -355,9 +426,10 @@ export default (): AppConfig => {
   cookieSameSite: (process.env.COOKIE_SAMESITE ??
     (process.env.NODE_ENV === 'production' ? 'none' : 'lax')) as 'none' | 'lax',
   // 'console' (default, logs the code — no real delivery) or 'resend'.
-  emailProvider: process.env.EMAIL_PROVIDER ?? 'console',
-  resendApiKey: process.env.RESEND_API_KEY,
+  emailProvider,
+  resendApiKey,
   emailFrom: process.env.EMAIL_FROM ?? 'Polaris <login@polaris.app>',
+  emailTradeMaxPerMinute: requireNumber('EMAIL_TRADE_MAX_PER_MINUTE', 10, { min: 0, integer: true }),
   emailCodeTtlSecs: requireNumber('EMAIL_CODE_TTL_SECS', 600, { min: 1 }), // 10 minutes
   emailCodeMaxAttempts: requireNumber('EMAIL_CODE_MAX_ATTEMPTS', 5, { min: 1, integer: true }),
   emailCodeResendCooldownSecs: requireNumber('EMAIL_CODE_RESEND_COOLDOWN_SECS', 60, { min: 0 }),

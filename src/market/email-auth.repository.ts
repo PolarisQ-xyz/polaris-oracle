@@ -1,6 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import Database from 'better-sqlite3';
 import { DATABASE } from './database.provider';
+import { canonicalizeEmail } from './email-auth.service';
 
 const EXPIRED_CODE_SWEEP_MS = 60 * 60 * 1000;
 
@@ -52,7 +53,26 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_key_exports_email ON email_key_exports(email);
+      CREATE TABLE IF NOT EXISTS email_aliases (
+        alias TEXT PRIMARY KEY,
+        canonical TEXT NOT NULL
+      );
     `);
+  }
+
+  /**
+   * Maps an email to the single canonical key used for every `email_wallets`
+   * and `email_key_exports` access. Aliases recorded by the migration (for
+   * rows created before canonicalization was introduced) are resolved first,
+   * then the result is canonicalized so callers never have to remember to do
+   * it themselves.
+   */
+  resolveEmail(email: string): string {
+    const trimmed = email.trim().toLowerCase();
+    const alias = this.db
+      .prepare('SELECT canonical FROM email_aliases WHERE alias = ?')
+      .get(trimmed) as { canonical: string } | undefined;
+    return canonicalizeEmail(alias ? alias.canonical : trimmed);
   }
 
   /** Note: `attempts` is deliberately left out of the ON CONFLICT update — a resend must not reset the guess counter, or an attacker could refresh their attempt budget just by requesting a new code. */
@@ -84,7 +104,7 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
   }
 
   getWallet(email: string): EmailWalletRow | undefined {
-    return this.db.prepare('SELECT * FROM email_wallets WHERE email = ?').get(email) as
+    return this.db.prepare('SELECT * FROM email_wallets WHERE email = ?').get(this.resolveEmail(email)) as
       | EmailWalletRow
       | undefined;
   }
@@ -100,17 +120,29 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
         `INSERT INTO email_wallets (email, address, public_key_hex, encrypted_private_key, created_at)
          VALUES (@email, @address, @publicKeyHex, @encryptedPrivateKey, @createdAt)`,
       )
-      .run({ email, address, publicKeyHex, encryptedPrivateKey, createdAt: Date.now() });
+      .run({
+        email: this.resolveEmail(email),
+        address,
+        publicKeyHex,
+        encryptedPrivateKey,
+        createdAt: Date.now(),
+      });
   }
 
   /** Records an audit entry for each key export. */
   recordKeyExport(email: string): void {
-    this.db.prepare('INSERT INTO email_key_exports (email, created_at) VALUES (?, ?)').run(email, Date.now());
+    this.db
+      .prepare('INSERT INTO email_key_exports (email, created_at) VALUES (?, ?)')
+      .run(this.resolveEmail(email), Date.now());
   }
 
   /** Returns the number of key exports for `email` in the last hour — callers enforce a rate limit. */
   countRecentKeyExports(email: string, windowMs = 60 * 60 * 1000): number {
     const since = Date.now() - windowMs;
-    return (this.db.prepare('SELECT COUNT(*) as n FROM email_key_exports WHERE email = ? AND created_at >= ?').get(email, since) as { n: number }).n;
+    return (
+      this.db
+        .prepare('SELECT COUNT(*) as n FROM email_key_exports WHERE email = ? AND created_at >= ?')
+        .get(this.resolveEmail(email), since) as { n: number }
+    ).n;
   }
 }
