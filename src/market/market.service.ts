@@ -49,6 +49,25 @@ const LEDGER_LAG_BUFFER_MS = 8_000;
  * expiry, so `scheduleAt` waits in hops no longer than this.
  */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/**
+ * Spacing between arming each overdue market on boot (#106). Without a
+ * stagger, `onModuleInit` fires `arm()` for every watching/pending market
+ * in the same tick, so a restart with many overdue markets produces a
+ * burst of concurrent RPC reads and settle/cancel submissions that can
+ * trip rate limits or exhaust the RPC connection pool. 2s per market is
+ * short enough that a handful of markets are all armed within seconds,
+ * and long enough to spread the load.
+ */
+const BOOT_ARM_STAGGER_MS = 2_000;
+/**
+ * Delay before retrying a failed `cancel` (#105). Cancel is permissionless
+ * and idempotent-safe on-chain, so a transient failure (RPC blip, timeout)
+ * is worth retrying automatically rather than leaving the market stuck in
+ * `pending` until an admin notices. 5 minutes is comfortably longer than a
+ * single RPC hiccup but still well inside the window where a bettor would
+ * care about the market being finalized.
+ */
+const CANCEL_RETRY_DELAY_MS = 5 * 60_000;
 
 /**
  * Owns the in-memory timer state that drives settlement automation. The
@@ -270,6 +289,10 @@ export class MarketService implements OnModuleInit {
         this.metrics.inc('polaris_settle_success');
         return;
       } catch (err) {
+        // Any rejection from `stellar.settle` — including a missing tx hash
+        // (see StellarService.txHashOf) — is an ordinary settle failure: try
+        // to reconcile against chain state first, then retry or fall back to
+        // the cancel backstop. No error type is special-cased here.
         const message = (err as Error).message;
         if (await this.reconcileWithChain(m)) return;
         if (attempt < settleRetryAttempts) {

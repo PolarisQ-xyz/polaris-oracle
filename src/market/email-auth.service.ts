@@ -95,6 +95,13 @@ export class EmailAuthService {
     if (!row) {
       throw new EmailAuthError('No code was requested for this email, or it already expired. Request a new one.');
     }
+    if (Date.now() > row.expires_at) {
+      // Expiry is checked before attempts so a locked-out row is cleared once
+      // its TTL passes instead of rejecting forever: the lockout is
+      // time-bounded, and the next requestCode issues a fresh attempts=0 row.
+      this.repo.deleteCode(normalized);
+      throw new EmailAuthError('This code expired. Request a new one.');
+    }
     const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
     if (row.attempts >= maxAttempts) {
       // Do NOT delete the row here: deleting it would let a caller simply
@@ -102,10 +109,6 @@ export class EmailAuthService {
       // defeating the lockout. The row (and its attempts count) is left in
       // place until it naturally expires.
       throw new EmailAuthError('Too many incorrect attempts. Request a new code once this one expires.');
-    }
-    if (Date.now() > row.expires_at) {
-      this.repo.deleteCode(normalized);
-      throw new EmailAuthError('This code expired. Request a new one.');
     }
     if (!timingSafeEqual(Buffer.from(hashCode(code)), Buffer.from(row.code_hash))) {
       this.repo.incrementAttempts(normalized);

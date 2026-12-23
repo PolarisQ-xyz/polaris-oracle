@@ -198,7 +198,7 @@ export class MarketController {
       feedId,
     });
 
-    this.activity.recordAdminAction({
+    await this.recordAdminActionBestEffort({
       action: 'create',
       targetContractId: contractId,
       paramsJson: JSON.stringify(dto),
@@ -213,54 +213,26 @@ export class MarketController {
   @HttpCode(200)
   async runFactory() {
     const result = await this.factory.run();
-    this.activity.recordAdminAction({ action: 'factory/run', result: 'ok' });
+    await this.recordAdminActionBestEffort({ action: 'factory/run', result: 'ok' });
     return result;
   }
 
   @Post('factory/pause')
   @UseGuards(AdminGuard)
   @HttpCode(200)
-  pauseFactory() {
-    return this.factory.pause();
+  async pauseFactory() {
+    this.factory.pause();
+    await this.recordAdminActionBestEffort({ action: 'factory/pause', result: 'ok' });
+    return { paused: true };
   }
 
   @Post('factory/resume')
   @UseGuards(AdminGuard)
   @HttpCode(200)
-  resumeFactory() {
-    return this.factory.resume();
-  }
-
-  /**
-   * Retry settle/cancel for every pending market in one admin call (#180).
-   * Markets past grace are tried for cancel; others are tried for settle.
-   * Processed sequentially so sequence-number collisions on the shared
-   * source account are avoided.
-   */
-  @Post('pending/retry')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async retryPending() {
-    const pending = this.markets.list().filter((m) => m.status === 'pending');
-    const results: { contractId: string; action: 'settle' | 'cancel'; outcome: 'ok' | 'error'; error?: string }[] = [];
-    const now = Date.now();
-
-    for (const m of pending) {
-      const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
-      const action: 'settle' | 'cancel' = now > graceEndMs ? 'cancel' : 'settle';
-      try {
-        if (action === 'cancel') {
-          await this.markets.triggerCancel(m.contractId);
-        } else {
-          await this.markets.triggerSettle(m.contractId);
-        }
-        results.push({ contractId: m.contractId, action, outcome: 'ok' });
-      } catch (err) {
-        results.push({ contractId: m.contractId, action, outcome: 'error', error: (err as Error).message });
-      }
-    }
-
-    return { processed: results.length, results };
+  async resumeFactory() {
+    this.factory.resume();
+    await this.recordAdminActionBestEffort({ action: 'factory/resume', result: 'ok' });
+    return { paused: false };
   }
 
   @Post('watch')
@@ -274,7 +246,7 @@ export class MarketController {
       gracePeriodSecs: Number(state.gracePeriod),
       feedId: state.feedId,
     });
-    this.activity.recordAdminAction({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
+    await this.recordAdminActionBestEffort({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
     return watched;
   }
 
@@ -284,7 +256,7 @@ export class MarketController {
   async settle(@Param('id') id: string) {
     this.validateId(id);
     await this.markets.triggerSettle(id);
-    this.activity.recordAdminAction({ action: 'settle', targetContractId: id, result: 'ok' });
+    await this.recordAdminActionBestEffort({ action: 'settle', targetContractId: id, result: 'ok' });
     return this.markets.get(id);
   }
 
@@ -294,30 +266,21 @@ export class MarketController {
   async cancel(@Param('id') id: string) {
     this.validateId(id);
     await this.markets.triggerCancel(id);
-    this.activity.recordAdminAction({ action: 'cancel', targetContractId: id, result: 'ok' });
+    await this.recordAdminActionBestEffort({ action: 'cancel', targetContractId: id, result: 'ok' });
     return this.markets.get(id);
-  }
-
-  // ── #179: factory pause / resume ──────────────────────────────────────────
-
-  @Post('factory/pause')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  pauseFactory() {
-    this.factory.pause();
-    return { paused: true };
-  }
-
-  @Post('factory/resume')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  resumeFactory() {
-    this.factory.resume();
-    return { paused: false };
   }
 
   // ── #180: bulk pending retry ───────────────────────────────────────────────
 
+  /**
+   * Retry settle/cancel for every pending market in one admin call (#180).
+   * Markets past grace are tried for cancel; others are tried for settle.
+   * Processed sequentially so sequence-number collisions on the shared
+   * source account are avoided.
+   *
+   * Response shape:
+   * `{ processed: number, results: Array<{ contractId: string, outcome: 'cancel' | 'settle' | 'error', error?: string }> }`
+   */
   @Post('pending/retry')
   @UseGuards(AdminGuard)
   @HttpCode(200)
@@ -340,5 +303,22 @@ export class MarketController {
       }
     }
     return { processed: results.length, results };
+  }
+
+  /**
+   * Best-effort admin audit logging: a failure to record the audit entry
+   * must never turn an action that already completed on-chain into a 500.
+   */
+  private async recordAdminActionBestEffort(entry: {
+    action: string;
+    targetContractId?: string;
+    paramsJson?: string;
+    result: string;
+  }): Promise<void> {
+    try {
+      await this.activity.recordAdminAction(entry);
+    } catch {
+      // Swallow audit failures — the action itself already succeeded.
+    }
   }
 }
