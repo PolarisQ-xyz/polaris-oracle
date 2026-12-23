@@ -42,7 +42,10 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
   // starting a create — checked+added synchronously with hasOpenMarket in
   // rollFeed, so there's no await between the check and the reservation.
   private readonly rolling = new Set<number>();
-  private paused = false;
+  // Markets that deployed successfully but whose watch() call threw — kept
+  // so the next rollFeed re-tracks the same contract instead of deploying a
+  // new one (issue #130).
+  private readonly orphans = new Map<number, Omit<WatchedMarket, 'status' | 'createdAt' | 'updatedAt'>>();
 
   constructor(
     private readonly repo: MarketRepository,
@@ -150,20 +153,6 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
    * 'finalized' event call, so there's exactly one place that can start a
    * creation, not two independently-maintained ones.
    */
-  pause(): void {
-    this.paused = true;
-    this.logger.warn('market factory paused');
-  }
-
-  resume(): void {
-    this.paused = false;
-    this.logger.log('market factory resumed');
-  }
-
-  isPaused(): boolean {
-    return this.paused;
-  }
-
   private async rollFeed(
     entry: FeedCatalogEntry,
   ): Promise<

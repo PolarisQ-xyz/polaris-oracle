@@ -112,7 +112,11 @@ export class PerpetualController {
     });
 
     const watched = this.perpetuals.watch(contractId);
-    this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/create ${contractId}: ${(err as Error).message}`);
+    }
     return { ...watched, initTxHash };
   }
 
@@ -210,7 +214,11 @@ export class PerpetualController {
     }
     await this.stellar.refreshMockRedstonePrice(mockRedstoneContract, priceCents);
     const txHash = await this.stellar.recordPriceCheckpoint(id, payload);
-    this.activity.recordAdminAction({ action: 'perpetual/checkpoint', targetContractId: id, result: txHash });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/checkpoint', targetContractId: id, result: txHash });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/checkpoint ${id}: ${(err as Error).message}`);
+    }
     return { txHash, ...(await this.stellar.getPerpetualState(id)) };
   }
 
@@ -228,7 +236,11 @@ export class PerpetualController {
     // own function kind rather than folded into fee-revenue accounting —
     // see AdminController.feeRevenue()'s doc comment on why only
     // buy/sell ever pay a fee.
-    this.activity.recordAdminAction({ action: 'perpetual/terminate', targetContractId: id, result: p?.terminateTxHash ?? 'pending' });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/terminate', targetContractId: id, result: p?.terminateTxHash ?? 'pending' });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/terminate ${id}: ${(err as Error).message}`);
+    }
     if (p?.terminateTxHash) {
       try {
         this.activity.recordWalletAction({

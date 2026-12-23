@@ -150,4 +150,135 @@ describe('AdminController.network — XLM balance fields and low-balance warning
     await controller.network();
     expect(loggerWarnSpy).not.toHaveBeenCalled();
   });
+
+  it('returns CSV with text/csv content type and attachment disposition when format=csv', async () => {
+    const { controller } = makeController({
+      oracleBalance: 500_000_000n,
+      deployerBalance: 200_000_000n,
+    });
+    const res = {
+      setHeader: jest.fn(),
+      send: jest.fn(),
+    };
+    await controller.network('csv', res as never);
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv');
+    expect(res.setHeader).toHaveBeenCalledWith(
+      'Content-Disposition',
+      expect.stringContaining('attachment'),
+    );
+    expect(res.send).toHaveBeenCalledTimes(1);
+    const csv = res.send.mock.calls[0][0] as string;
+    expect(csv).toContain('oracleBalanceStroops');
+    expect(csv).toContain('500000000');
+    expect(csv).toContain('200000000');
+  });
+
+  it('preserves JSON behavior when format is absent or not csv', async () => {
+    const { controller } = makeController({
+      oracleBalance: 500_000_000n,
+      deployerBalance: 200_000_000n,
+    });
+    const res = {
+      setHeader: jest.fn(),
+      send: jest.fn(),
+    };
+    const result = await controller.network(undefined, res as never);
+    expect(res.send).not.toHaveBeenCalled();
+    expect(result.oracleBalanceStroops).toBe('500000000');
+  });
+});
+
+/**
+ * Tests for the distinction between "account not found" and RPC failures in
+ * `StellarService.getAccountXlmBalanceStroops` (issue #283).
+ *
+ * Previously any failure (timeout, 5xx, DNS) was swallowed and reported as
+ * `null`, which the dashboard renders identically to "deployer never funded".
+ * Now only a genuine not-found yields `null`; other errors propagate so the
+ * operator sees an accurate error instead of a misleading zero-balance state.
+ */
+describe('StellarService.getAccountXlmBalanceStroops — not-found vs RPC failure (issue #283)', () => {
+  // Imported lazily so this spec file stays decoupled from the service's
+  // constructor wiring; the service is mocked at the module boundary.
+  type StellarServiceModule = typeof import('./stellar.service');
+
+  function makeNotFoundError(): Error {
+    const err = new Error('Account not found');
+    err.name = 'NotFoundError';
+    return err;
+  }
+
+  function makeRpcError(status: number): Error {
+    const err = new Error(`Request failed with status ${status}`) as Error & { status?: number };
+    err.status = status;
+    return err;
+  }
+
+  function makeServiceWithAccountResponse(getAccount: jest.Mock) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const mod = require('./stellar.service') as StellarServiceModule;
+    const ServiceCtor = (mod as unknown as { StellarService: new (...args: unknown[]) => {
+      getAccountXlmBalanceStroops: (publicKey: string) => Promise<bigint | null>;
+    } }).StellarService;
+
+    const config = {
+      get: (key: string) => {
+        if (key === 'stellarRpcUrl') return 'https://rpc.example.invalid';
+        if (key === 'stellarNetworkPassphrase') return 'Test SDF Network ; September 2015';
+        return undefined;
+      },
+    };
+
+    const service = new ServiceCtor(config, { getAccount });
+    return service;
+  }
+
+  it('returns null when the account is not found on-chain', async () => {
+    const getAccount = jest.fn().mockRejectedValue(makeNotFoundError());
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GNOTFOUND')).resolves.toBeNull();
+  });
+
+  it('returns null when the RPC responds with a 404', async () => {
+    const getAccount = jest.fn().mockRejectedValue(makeRpcError(404));
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GNOTFOUND')).resolves.toBeNull();
+  });
+
+  it('propagates network/RPC failures instead of reporting an unfunded account', async () => {
+    const getAccount = jest.fn().mockRejectedValue(makeRpcError(503));
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GORACLE')).rejects.toThrow(/503/);
+  });
+
+  it('propagates timeouts and DNS failures', async () => {
+    const timeout = Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    const getAccount = jest.fn().mockRejectedValue(timeout);
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GORACLE')).rejects.toThrow(/ETIMEDOUT/);
+  });
+
+  it("converts '12345.6789012' to exactly 123456789012n stroops", async () => {
+    const getAccount = jest.fn().mockResolvedValue({
+      balances: [{ asset_type: 'native', balance: '12345.6789012' }],
+    });
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GORACLE')).resolves.toBe(123456789012n);
+  });
+
+  it('converts whole-number balances without float rounding', async () => {
+    const getAccount = jest.fn().mockResolvedValue({
+      balances: [{ asset_type: 'native', balance: '1000000.0000000' }],
+    });
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GORACLE')).resolves.toBe(10000000000000n);
+  });
+
+  it('pads short fractional parts to 7 digits', async () => {
+    const getAccount = jest.fn().mockResolvedValue({
+      balances: [{ asset_type: 'native', balance: '1.5' }],
+    });
+    const service = makeServiceWithAccountResponse(getAccount);
+    await expect(service.getAccountXlmBalanceStroops('GORACLE')).resolves.toBe(15000000n);
+  });
 });

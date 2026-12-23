@@ -1,4 +1,4 @@
-import { IsInt, IsNumberString, IsOptional, IsPositive, IsString, Min, Max } from 'class-validator';
+import { IsInt, IsNumberString, IsOptional, IsPositive, IsString, Max, Min } from 'class-validator';
 
 export class CreateMarketDto {
   /** Strike price in whole US cents, e.g. 15000000 = $150,000.00. */

@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { marketSpec, perpetualSpec, factorySpec, vaultSpec, mockRedstoneSpec } from './contracts';
 import type { OnChainMarket } from './market.types';
 import type { OnChainPerpetual } from './perpetual.types';
-import { redactSecrets, sanitizeCliError, extractContractId, parseReflectorPrice } from './stellar-cli-utils';
+import { sanitizeCliError, extractContractId, parseReflectorPrice } from './stellar-cli-utils';
 
 const execFileAsync = promisify(execFile);
 
@@ -295,6 +295,14 @@ export class StellarService implements OnModuleInit {
   /** Serializes sequence-number-sensitive submits per signing account — see account-lock.ts's doc comment. */
   private readonly accountLock: AsyncLock;
   private readonly deployerAccountLock: AsyncLock;
+  /**
+   * Cache of `contract.Client` instances built via `Client.from` (which
+   * fetches the contract's spec over RPC). Keyed by `contractId`; the value
+   * is the in-flight or resolved promise so concurrent callers share one
+   * fetch. A rejected promise is evicted so a transient failure can be
+   * retried on the next call.
+   */
+  private readonly contractClients = new Map<string, Promise<StellarContract.Client>>();
 
   constructor(private readonly config: ConfigService) {
     const secret = this.config.get<string>('oracleSecretKey');
@@ -366,19 +374,22 @@ export class StellarService implements OnModuleInit {
    * (issue #163).  Returns `null` when the account is not found on the
    * network — a new deployer key that has never been funded will return null
    * rather than throw, so the caller can present a warning without crashing.
+   * Any other failure (timeout, 5xx, DNS) is rethrown: reporting an RPC
+   * outage as "unfunded" would send an operator chasing the wrong problem.
    */
   async getAccountXlmBalanceStroops(publicKey: string): Promise<bigint | null> {
+    let account: Awaited<ReturnType<rpc.Server['getAccount']>>;
     try {
-      const account = await this.server.getAccount(publicKey);
-      const nativeBalance = account.balances.find(
-        (b: { asset_type: string }) => b.asset_type === 'native',
-      ) as { asset_type: 'native'; balance: string } | undefined;
-      if (!nativeBalance) return null;
-      // Stellar balances are in XLM with 7 decimal places; stroops = balance * 10_000_000
-      return BigInt(Math.round(parseFloat(nativeBalance.balance) * 10_000_000));
-    } catch {
-      return null;
+      account = await this.server.getAccount(publicKey);
+    } catch (err) {
+      if (isAccountNotFoundError(err)) return null;
+      throw err;
     }
+    const nativeBalance = account.balances.find(
+      (b: { asset_type: string }) => b.asset_type === 'native',
+    ) as { asset_type: 'native'; balance: string } | undefined;
+    if (!nativeBalance) return null;
+    return xlmToStroops(nativeBalance.balance);
   }
 
   /**
@@ -427,6 +438,33 @@ export class StellarService implements OnModuleInit {
 
   private vaultClient(contractId: string) {
     return this.buildClient<VaultContractMethods>(vaultSpec, contractId);
+  }
+
+  /**
+   * Returns a `contract.Client` for `contractId`, building it via
+   * `StellarContract.Client.from` at most once per process. Used for
+   * contracts with no locally-vendored spec (SAC, Reflector), where
+   * `Client.from` fetches the spec over RPC — caching avoids paying that
+   * round trip on every request.
+   */
+  private getContractClient(contractId: string): Promise<StellarContract.Client> {
+    const cached = this.contractClients.get(contractId);
+    if (cached) return cached;
+    const pending = StellarContract.Client.from({
+      contractId,
+      networkPassphrase: this.networkPassphrase,
+      rpcUrl: this.rpcUrl,
+      allowHttp: this.rpcUrl.startsWith('http://'),
+      publicKey: this.keypair.publicKey(),
+    }).catch((err) => {
+      // Evict so a transient failure doesn't poison the cache forever.
+      if (this.contractClients.get(contractId) === pending) {
+        this.contractClients.delete(contractId);
+      }
+      throw err;
+    });
+    this.contractClients.set(contractId, pending);
+    return pending;
   }
 
   /**
@@ -540,7 +578,7 @@ export class StellarService implements OnModuleInit {
       const client = this.buildClient<PerpetualContractMethods>(perpetualSpec, contractId, this.deployerKeypair);
       const tx = await this.withRpcRetry(() => client.terminate({ admin: this.deployerKeypair.publicKey() }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -564,7 +602,7 @@ export class StellarService implements OnModuleInit {
       const timestamp = BigInt(Math.floor(Date.now() / 1000));
       const tx = await this.withRpcRetry(() => client.set_price({ price, timestamp }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -574,26 +612,31 @@ export class StellarService implements OnModuleInit {
       const client = this.perpetualClient(contractId);
       const tx = await this.withRpcRetry(() => client.record_price_checkpoint({ payload }));
       const sent = await tx.signAndSend();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
   // ---------- oracle-authorized writes ----------
   //
-  // settle/cancel/settleViaReflector/vaultWithdraw/deployWallet/initializeFactory
-  // all sign with this process's own keypair against its single source
-  // account. Each one is wrapped in `accountLock.run` (see account-lock.ts)
-  // because `signAndSend` internally fetches the account's current sequence
-  // number before submitting — two of these running concurrently (e.g. an
-  // admin-triggered settle while a scheduled retry is also submitting) would
-  // otherwise race to read the same sequence number and one submit fails
-  // with `tx_bad_seq`.
+  // Every write that signs with this process's own keypair against its
+  // single source account is wrapped in `accountLock.run` (see
+  // account-lock.ts): settle, settleViaReflector, cancel, vaultWithdraw,
+  // vaultRedeemFromMarket, deployWallet, initializeFactory,
+  // recordPriceCheckpoint and refreshMockRedstonePrice. (`terminatePerpetual`
+  // signs with `deployerKeypair` instead and is wrapped in
+  // `deployerAccountLock.run`.) `signAndSend` internally fetches the
+  // account's current sequence number before submitting — two of these
+  // running concurrently (e.g. an admin-triggered settle while a scheduled
+  // retry is also submitting) would otherwise race to read the same
+  // sequence number and one submit fails with `tx_bad_seq`.
 
   async settle(contractId: string, payload: Buffer): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.settle({ payload }), `settle(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.settle({ payload }), `settle(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   /**
@@ -609,17 +652,21 @@ export class StellarService implements OnModuleInit {
    * other settle failure (falls through to the cancel fallback).
    */
   async settleViaReflector(contractId: string): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.settle_via_reflector(), `settle_via_reflector(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.settle_via_reflector(), `settle_via_reflector(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   async cancel(contractId: string): Promise<string> {
-    const client = this.marketClient(contractId);
-    const tx = await this.withRpcRetry(() => client.cancel(), `cancel(${contractId})`);
-    const sent = await tx.signAndSend();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.marketClient(contractId);
+      const tx = await this.withRpcRetry(() => client.cancel(), `cancel(${contractId})`);
+      const sent = await tx.signAndSend();
+      return this.txHashOf(sent);
+    });
   }
 
   /**
@@ -663,7 +710,7 @@ export class StellarService implements OnModuleInit {
       );
       const sent = await tx.signAndSend();
       sent.result.unwrap();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
@@ -721,13 +768,7 @@ export class StellarService implements OnModuleInit {
    * needed, `oraclePublicKey` is only the simulation's source account.
    */
   async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
-    const client = await StellarContract.Client.from({
-      contractId: tokenContractId,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.keypair.publicKey(),
-    });
+    const client = await this.getContractClient(tokenContractId);
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>
       (client as unknown as SacBalanceClient).balance({
         id: holderAddress,
@@ -749,22 +790,24 @@ export class StellarService implements OnModuleInit {
       );
       const sent = await tx.signAndSend();
       sent.result.unwrap();
-      return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+      return this.txHashOf(sent);
     });
   }
 
   /** Moves a finalized market's remaining payout back into the vault's shared custody — the counterpart `MarketFactoryService` never called after seeding a market via `vaultWithdraw`, leaving payouts stuck outside the vault indefinitely. */
   async vaultRedeemFromMarket(vaultContractId: string, marketContractId: string): Promise<string> {
-    const client = this.vaultClient(vaultContractId);
-    const tx = await this.withRpcRetry(() =>
-      client.redeem_from_market({
-        admin: this.oraclePublicKey,
-        market: marketContractId,
-      }),
-    );
-    const sent = await tx.signAndSend();
-    sent.result.unwrap();
-    return sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '';
+    return this.accountLock.run(async () => {
+      const client = this.vaultClient(vaultContractId);
+      const tx = await this.withRpcRetry(() =>
+        client.redeem_from_market({
+          admin: this.oraclePublicKey,
+          market: marketContractId,
+        }),
+      );
+      const sent = await tx.signAndSend();
+      sent.result.unwrap();
+      return this.txHashOf(sent);
+    });
   }
 
   // ---------- market deployment (Stellar CLI) ----------
@@ -783,12 +826,14 @@ export class StellarService implements OnModuleInit {
   // gotchas: `libdbus-1-3`) for correctness confidence on the piece most
   // likely to silently misbehave if hand-rolled blind.
   //
-  // `--source` is passed the raw secret directly (the CLI accepts a secret
-  // key or seed phrase as an alternative to a named identity). Uses
-  // `deployerSecretKey`/`deployerPublicKey`, not the main oracle key —
-  // `initialize`'s `admin` parameter is set to the *deployer's* public
-  // address below, and `admin.require_auth()` needs whichever key signs
-  // this transaction to match it. See the field doc comment on
+  // `--source` is passed the *named* CLI identity `deployerCliIdentity`
+  // (`polaris-oracle-deployer`), never the raw secret — the secret is
+  // registered with the CLI once per process by `ensureDeployerCliIdentity`
+  // (see its doc comment), which writes it to the child's stdin rather than
+  // argv. Uses `deployerSecretKey`/`deployerPublicKey`, not the main oracle
+  // key — `initialize`'s `admin` parameter is set to the *deployer's*
+  // public address below, and `admin.require_auth()` needs whichever key
+  // signs this transaction to match it. See the field doc comment on
   // `deployerKeypair` for why this split is safe and worth having.
   async deployMarket(params: CreateMarketParams): Promise<{ contractId: string; initTxHash: string }> {
     return this.deployAndInitialize(
@@ -910,13 +955,7 @@ export class StellarService implements OnModuleInit {
   async getReflectorPriceCents(reflectorContract: string, asset: string): Promise<bigint> {
     // Read-only simulation via contract.Client (like tokenBalance): no CLI
     // process and no secret — oraclePublicKey is only the simulation source.
-    const client = (await StellarContract.Client.from({
-      contractId: reflectorContract,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.oraclePublicKey,
-    })) as unknown as {
+    const client = (await this.getContractClient(reflectorContract)) as unknown as {
       lastprice(args: { asset: { tag: 'Other'; values: [string] } }): Promise<StellarContract.AssembledTransaction<{ price: bigint; timestamp: bigint } | undefined | null>>;
       decimals(): Promise<StellarContract.AssembledTransaction<number>>;
     };
@@ -975,6 +1014,7 @@ export class StellarService implements OnModuleInit {
     initArgs: string[],
     readState: (contractId: string) => Promise<{ status: string }>,
   ): Promise<{ contractId: string; initTxHash: string }> {
+    await this.ensureDeployerCliIdentity();
     const network = this.config.get<string>('stellarNetwork')!;
     const deploy = await this.execStellarCli([
       'contract',
@@ -990,7 +1030,7 @@ export class StellarService implements OnModuleInit {
       '--network-passphrase',
       this.networkPassphrase,
     ]);
-    const contractId = deploy.stdout.trim().split('\n').pop()!.trim();
+    const contractId = extractContractId(deploy.stdout);
     this.logger.log(`deployed ${label} contract ${contractId}`);
 
     await this.waitForContractVisible(contractId);
@@ -1039,6 +1079,58 @@ export class StellarService implements OnModuleInit {
     }
   }
 
+  /**
+   * Registers `deployerSecretKey` with the local `stellar` CLI under the
+   * named identity `deployerCliIdentity`, so `--source polaris-oracle-deployer`
+   * resolves in a fresh container (the runtime image starts with an empty
+   * CLI config as the `node` user). Memoised in `deployerCliIdentityReady`
+   * so it runs at most once per process; a failed registration clears the
+   * memo so a later deploy can retry.
+   *
+   * The secret is written to the child's stdin (`stellar keys add <name>
+   * --secret-key` prompts for it) and never appears in argv. The thrown
+   * error is sanitized so the secret cannot leak through it.
+   */
+  private ensureDeployerCliIdentity(): Promise<void> {
+    if (!this.deployerCliIdentityReady) {
+      this.deployerCliIdentityReady = this.registerDeployerCliIdentity().catch((err) => {
+        this.deployerCliIdentityReady = null;
+        throw err;
+      });
+    }
+    return this.deployerCliIdentityReady;
+  }
+
+  private async registerDeployerCliIdentity(): Promise<void> {
+    const args = ['keys', 'add', this.deployerCliIdentity, '--secret-key'];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile(
+          'stellar',
+          args,
+          { timeout: CLI_TIMEOUT_MS, killSignal: 'SIGKILL' },
+          (err, _stdout, stderr) => {
+            if (err) {
+              const message = (stderr && stderr.trim()) || err.message;
+              reject(new Error(message));
+              return;
+            }
+            resolve();
+          },
+        );
+        child.stdin?.end(`${this.deployerSecretKey}\n`);
+      });
+    } catch (err) {
+      const message = sanitizeCliError(
+        (err as { stderr?: string; message: string }).stderr ?? (err as Error).message,
+        [this.deployerSecretKey],
+      );
+      throw new Error(
+        `[StellarService] failed to register deployer CLI identity "${this.deployerCliIdentity}": ${summaryLine(message)}`,
+      );
+    }
+  }
+
   /** Runs a `stellar` CLI call, retrying past the transient failures identified by `isTransientStellarCliError`. Permanent errors (classified by `PERMANENT_CONTRACT_ERROR`) fail immediately — retrying a genuine error (bad params, insufficient balance) would just waste time before failing anyway. */
   private async execStellarCli(
     args: string[],
@@ -1054,15 +1146,17 @@ export class StellarService implements OnModuleInit {
         const message = timedOut
           ? `stellar CLI timed out after ${CLI_TIMEOUT_MS}ms`
           : ((err as { stderr?: string; message: string }).stderr ?? (err as Error).message);
-        if (timedOut && attempt === attempts) throw new Error(message);
-        if (attempt === attempts || (!timedOut && !isTransientStellarCliError(message))) throw err;
+        if (timedOut && attempt === attempts) throw sanitizeCliError(new Error(message));
+        if (attempt === attempts || (!timedOut && !isTransientStellarCliError(message))) {
+          throw sanitizeCliError(err);
+        }
         this.logger.warn(
           `stellar CLI call failed transiently (attempt ${attempt}/${attempts}), retrying: ${summaryLine(message)}`,
         );
         await sleep(CLI_RETRY_DELAY_MS);
       }
     }
-    throw lastErr;
+    throw sanitizeCliError(lastErr);
   }
 
   /** Polls the RPC for the contract instance entry until visible (up to 30s), so `initialize` doesn't race deploy propagation. */
@@ -1125,6 +1219,34 @@ interface RawOnChainPerpetual {
   initial_liquidity: bigint;
   last_price_cents: bigint;
   last_price_at: bigint;
+}
+
+/**
+ * True only for the SDK's "account does not exist" shape — a `NotFoundError`
+ * or an HTTP 404 — so `getAccountXlmBalanceStroops` can distinguish an
+ * unfunded account from an RPC outage.
+ */
+function isAccountNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; status?: number; response?: { status?: number }; message?: string };
+  if (e.name === 'NotFoundError') return true;
+  if (e.status === 404 || e.response?.status === 404) return true;
+  return typeof e.message === 'string' && /\b404\b|not found/i.test(e.message);
+}
+
+/**
+ * Exact XLM-string → stroops conversion (7 decimal places), avoiding the
+ * float rounding `parseFloat(balance) * 10_000_000` introduces.
+ */
+function xlmToStroops(balance: string): bigint {
+  const trimmed = balance.trim();
+  const negative = trimmed.startsWith('-');
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [wholePart, fracPart = ''] = unsigned.split('.');
+  const whole = wholePart === '' ? '0' : wholePart;
+  const frac = (fracPart + '0000000').slice(0, 7);
+  const stroops = BigInt(whole) * 10_000_000n + BigInt(frac);
+  return negative ? -stroops : stroops;
 }
 
 function normalizePerpetual(raw: RawOnChainPerpetual): OnChainPerpetual {

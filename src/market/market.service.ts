@@ -57,6 +57,25 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
  * actually reports.
  */
 const DRIFT_CHECK_INTERVAL_MS = 60_000;
+/**
+ * Spacing between arming each overdue market on boot (#106). Without a
+ * stagger, `onModuleInit` fires `arm()` for every watching/pending market
+ * in the same tick, so a restart with many overdue markets produces a
+ * burst of concurrent RPC reads and settle/cancel submissions that can
+ * trip rate limits or exhaust the RPC connection pool. 2s per market is
+ * short enough that a handful of markets are all armed within seconds,
+ * and long enough to spread the load.
+ */
+const BOOT_ARM_STAGGER_MS = 2_000;
+/**
+ * Delay before retrying a failed `cancel` (#105). Cancel is permissionless
+ * and idempotent-safe on-chain, so a transient failure (RPC blip, timeout)
+ * is worth retrying automatically rather than leaving the market stuck in
+ * `pending` until an admin notices. 5 minutes is comfortably longer than a
+ * single RPC hiccup but still well inside the window where a bettor would
+ * care about the market being finalized.
+ */
+const CANCEL_RETRY_DELAY_MS = 5 * 60_000;
 
 /**
  * Owns the in-memory timer state that drives settlement automation. The
@@ -147,11 +166,11 @@ export class MarketService implements OnModuleInit {
       for (const m of markets) {
         if (this.isTerminal(m.status)) continue;
         try {
-          const onChain = await this.stellar.getMarket(m.contractId);
+          const onChain = await this.stellar.getMarketState(m.contractId);
           if (!onChain) continue;
           const onChainStatus = this.mapOnChainStatus(onChain);
           if (onChainStatus && onChainStatus !== m.status) {
-            this.metrics.increment('polaris_drift_detected');
+            this.metrics.inc('polaris_drift_detected');
             this.logger.warn(
               `Drift detected for market ${m.contractId}: cached status=${m.status} but on-chain status=${onChainStatus}`,
             );
@@ -171,14 +190,12 @@ export class MarketService implements OnModuleInit {
     const raw = onChain.status;
     if (!raw) return undefined;
     switch (raw) {
-      case 'Active':
-      case 'active':
-        return 'watching';
-      case 'Resolved':
-      case 'resolved':
+      // `Open` is deliberately unmapped: a cached `watching`/`pending` market
+      // is legitimately Open on-chain, so only terminal states can drift.
+      case 'ResolvedYes':
+      case 'ResolvedNo':
         return 'settled';
       case 'Cancelled':
-      case 'cancelled':
         return 'cancelled';
       default:
         return undefined;
@@ -318,9 +335,77 @@ export class MarketService implements OnModuleInit {
     }
   }
 
+  /** Schedule a cancel to fire at grace-period end (plus lag buffer). Replaces any previously scheduled cancel for the same market. */
   private scheduleCancelFallback(m: WatchedMarket): void {
-    this.metrics.increment('polaris_cancel_fallback_scheduled');
-    this.scheduleAt(this.cancelTimers, m.contractId, Date.now(), () => void this.tryCancel(m));
+    const graceEndMs = m.expiry * 1000 + m.gracePeriodSecs * 1000;
+    const fireAtMs = graceEndMs + LEDGER_LAG_BUFFER_MS;
+    const delay = Math.max(0, fireAtMs - Date.now());
+    const existing = this.cancelTimers.get(m.contractId);
+    if (existing) clearTimeout(existing);
+    this.scheduleAt(this.cancelTimers, m.contractId, fireAtMs, () => void this.tryCancel(m));
+    this.logger.log(`scheduled cancel fallback for ${m.contractId} in ${Math.round(delay / 1000)}s`);
+    this.metrics.inc('polaris_cancel_fallback_scheduled');
+  }
+
+  private async trySettleInner(m: WatchedMarket): Promise<void> {
+    if (!this.oracle.isAvailable) {
+      // No Lazer payload to settle with at all (no PYTH_LAZER_TOKEN
+      // configured) — try the contract's Reflector-only settlement path
+      // before giving up to the cancel fallback. This is a genuine second
+      // settlement route, not a weaker one dressed up as equivalent: it
+      // still fails closed on a stale/unavailable/disagreeing oracle, the
+      // same discipline the Lazer path holds itself to. See
+      // StellarService.settleViaReflector's doc comment for why this can
+      // itself fail outright on an older market (deployed before this
+      // function existed on the contract) — that's an expected, handled
+      // case here, not a bug.
+      try {
+        const txHash = await this.stellar.settleViaReflector(m.contractId);
+        this.persist(m, { status: 'settled', settleTxHash: txHash, lastError: undefined });
+        this.logger.log(`settled ${m.contractId} via Reflector (no Lazer token configured) in tx ${txHash}`);
+        this.metrics.inc('polaris_settle_success');
+        return;
+      } catch (err) {
+        const message = (err as Error).message;
+        if (await this.reconcileWithChain(m)) return;
+        this.logger.warn(`Reflector-only settle failed for ${m.contractId}, falling back to cancel: ${message}`);
+        this.metrics.inc('polaris_settle_failure');
+        this.scheduleCancelFallback(m);
+        return;
+      }
+    }
+
+    const settleRetryAttempts = this.config.get<number>('settleRetryAttempts')!;
+    const settleTimeoutMs = this.config.get<number>('settleTimeoutMs')!;
+    const settleRetryDelayMs = this.config.get<number>('settleRetryDelayMs')!;
+    for (let attempt = 1; attempt <= settleRetryAttempts; attempt++) {
+      try {
+        const { payload, priceCents: lazerPriceCents } = await this.oracle.waitForUpdate(m.feedId, settleTimeoutMs);
+        await this.crossCheckAgainstHermes(m, lazerPriceCents);
+        const txHash = await this.stellar.settle(m.contractId, payload);
+        this.persist(m, { status: 'settled', settleTxHash: txHash, lastError: undefined });
+        this.logger.log(`settled ${m.contractId} in tx ${txHash}`);
+        this.metrics.inc('polaris_settle_success');
+        return;
+      } catch (err) {
+        // Any rejection from `stellar.settle` — including a missing tx hash
+        // (see StellarService.txHashOf) — is an ordinary settle failure: try
+        // to reconcile against chain state first, then retry or fall back to
+        // the cancel backstop. No error type is special-cased here.
+        const message = (err as Error).message;
+        if (await this.reconcileWithChain(m)) return;
+        if (attempt < settleRetryAttempts) {
+          this.logger.warn(
+            `settle attempt ${attempt}/${settleRetryAttempts} failed for ${m.contractId}, retrying in ${settleRetryDelayMs / 1000}s: ${message}`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, settleRetryDelayMs));
+          continue;
+        }
+        this.logger.error(`settle failed for ${m.contractId} after ${settleRetryAttempts} attempts: ${message}`);
+        this.persist(m, { status: 'pending', lastError: message });
+        this.scheduleCancelFallback(m);
+      }
+    }
   }
 
   private async tryCancel(m: WatchedMarket): Promise<void> {
