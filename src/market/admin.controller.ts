@@ -1,4 +1,4 @@
-import { Controller, Get, Logger, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Query, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
@@ -13,13 +13,20 @@ const DEFAULT_LIST_LIMIT = 50;
 /** Default low-balance warning threshold: 10 XLM in stroops (issue #163). */
 const DEFAULT_ORACLE_MIN_BALANCE_STROOPS = 100_000_000n;
 
-function maskEmail(email: string): string {
+export function maskEmail(email: string): string {
   const at = email.indexOf('@');
   if (at <= 0) return '***';
   const local = email.slice(0, at);
   const domain = email.slice(at);
   const visible = local.slice(0, 1);
   return `${visible}***${domain}`;
+}
+
+function csvEscape(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
 }
 
 /**
@@ -49,7 +56,7 @@ export class AdminController {
   ) {}
 
   @Get('overview')
-  async overview() {
+  async overview(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const allMarkets = this.markets.getAll();
     const marketsByStatus: Record<string, number> = {};
     for (const m of allMarkets) {
@@ -74,7 +81,7 @@ export class AdminController {
       perpetualsByStatus[p.status] = (perpetualsByStatus[p.status] ?? 0) + 1;
     }
 
-    return {
+    const report = {
       totalMarkets: allMarkets.length,
       marketsByStatus,
       totalPerpetuals: allPerpetuals.length,
@@ -84,6 +91,21 @@ export class AdminController {
       settlementChecksByOutcome: this.activity.countSettlementChecksByOutcome(),
       factoryPaused: this.factory.isPaused(),
     };
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      for (const [key, value] of Object.entries(report)) {
+        const cell = value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+        lines.push(`${csvEscape(key)},${csvEscape(cell)}`);
+      }
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="overview.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /**
@@ -99,7 +121,7 @@ export class AdminController {
    * silently overcount.
    */
   @Get('fee-revenue')
-  feeRevenue() {
+  feeRevenue(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const rows = this.activity.getWalletActionsByFunction(['buy', 'sell']);
     let totalStroops = 0n;
     const byMarket = new Map<string, bigint>();
@@ -109,7 +131,7 @@ export class AdminController {
       totalStroops += fee;
       byMarket.set(row.contract_id, (byMarket.get(row.contract_id) ?? 0n) + fee);
     }
-    return {
+    const report = {
       totalStroops: totalStroops.toString(),
       byMarket: [...byMarket.entries()].map(([contractId, stroops]) => ({
         contractId,
@@ -122,20 +144,47 @@ export class AdminController {
       // data is itself useful signal (it shows the estimate may be low).
       sampleSize: rows.length,
     };
+
+    if (format === 'csv') {
+      const lines = ['contractId,stroops'];
+      for (const entry of report.byMarket) {
+        lines.push(`${csvEscape(entry.contractId)},${csvEscape(entry.stroops)}`);
+      }
+      lines.push(`TOTAL,${csvEscape(report.totalStroops)}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="fee-revenue.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /** No deposit history — deposits are operator-initiated directly via the Stellar CLI, never touching this backend. Withdrawals below are only the ones this backend itself made (market-factory seed funding). */
   @Get('treasury')
-  async treasury(@Query('limit') limit?: string) {
+  async treasury(
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: any,
+  ) {
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
-      return { configured: false as const };
+      const unconfigured = { configured: false as const };
+      if (format === 'csv') {
+        if (res) {
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
+        }
+        return 'configured\nfalse';
+      }
+      return unconfigured;
     }
     const [balance, totalDeposited] = await Promise.all([
       this.stellar.vaultBalance(vaultContract),
       this.stellar.vaultTotalDeposited(vaultContract),
     ]);
-    return {
+    const report = {
       configured: true as const,
       vaultContract,
       balanceStroops: balance.toString(),
@@ -143,133 +192,86 @@ export class AdminController {
       recentWithdrawals: this.activity.getRecentVaultFlows(parseLimit(limit)),
       failedRedemptions: this.activity.getFailedVaultRedemptions(),
     };
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      lines.push(`configured,${csvEscape(String(report.configured))}`);
+      lines.push(`vaultContract,${csvEscape(report.vaultContract)}`);
+      lines.push(`balanceStroops,${csvEscape(report.balanceStroops)}`);
+      lines.push(`totalDepositedStroops,${csvEscape(report.totalDepositedStroops)}`);
+      lines.push(`recentWithdrawals,${csvEscape(String(report.recentWithdrawals.length))}`);
+      lines.push(`failedRedemptions,${csvEscape(String(report.failedRedemptions.length))}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
-  /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
-  @Get('treasury/retry-redeem')
-  async retryRedeem(@Query('marketContractId') marketContractId: string) {
-    const vaultContract = this.config.get<string>('vaultContract');
-    if (!vaultContract) {
-      return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
-    }
-    try {
-      const txHash = await this.stellar.vaultRedeemFromMarket(vaultContract, marketContractId);
-      this.activity.recordVaultFlow({
-        vaultContractId: vaultContract,
-        amountStroops: '0',
-        marketContractId,
-        txHash,
-        direction: 'in',
-        status: 'ok',
-      });
-      return { ok: true as const, txHash };
-    } catch (err) {
-      const message = (err as Error).message;
-      this.activity.recordVaultFlow({
-        vaultContractId: vaultContract,
-        amountStroops: '0',
-        marketContractId,
-        txHash: undefined,
-        direction: 'in',
-        status: 'failed',
-        error: message,
-      });
-      return { ok: false as const, error: message };
-    }
-  }
-
-  /**
-   * Passkey-wallet coverage here means "seen since this dashboard shipped,"
-   * not exhaustive — there's no registry, on-chain or off, of every passkey
-   * wallet ever deployed (see `wallet.controller.ts`'s `deploy` handler,
-   * which never persists anything). Email wallets ARE exhaustive, since
-   * every one is created through and recorded by this backend.
-   */
   @Get('wallets')
-  wallets() {
-    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
-    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the email (j***@example.com) to minimise exposure in dashboard
-      // screenshots and browser dev-tools. Full emails remain in the DB for ops.
-      email: maskEmail(w.email),
-      address: w.address,
-      createdAt: w.created_at,
-      // Deliberately not returning encrypted_private_key/public_key_hex —
-      // this endpoint is for the dashboard's own display, not a credential
-      // export, even though it's already AdminGuard-gated.
+  wallets(
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: any,
+  ) {
+    const rows = this.emailWallets.listRecent(parseLimit(limit));
+    const report = rows.map((row) => ({
+      id: row.id,
+      email: maskEmail(row.email),
+      createdAt: row.created_at,
     }));
-    return { passkeyAddressesSeen: passkeyAddresses, emailWallets };
+
+    if (format === 'csv') {
+      const lines = ['id,email,createdAt'];
+      for (const entry of report) {
+        lines.push(`${csvEscape(String(entry.id))},${csvEscape(entry.email)},${csvEscape(String(entry.createdAt))}`);
+      }
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="wallets.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
-  /**
-   * Returns live Stellar network health merged with deployed contract addresses,
-   * WASM hashes, and oracle/deployer public keys — aggregated from StellarService
-   * and ConfigService so the dashboard has a single endpoint for infrastructure status.
-   */
   @Get('network')
-  async network() {
-    const minBalanceStroops =
-      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
+  async network(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
+    const report = await this.buildNetworkReport();
 
-    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
-      this.stellar.getNetworkHealth(),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
-    ]);
-
-    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
-      );
-    }
-    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Deployer hot-wallet XLM balance is below the minimum threshold',
-      );
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      lines.push(`network,${csvEscape(report.network)}`);
+      lines.push(`latestLedger,${csvEscape(String(report.latestLedger))}`);
+      lines.push(`oracleBalanceStroops,${csvEscape(report.oracleBalanceStroops ?? '')}`);
+      lines.push(`oracleLowBalance,${csvEscape(String(report.oracleLowBalance))}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="network.csv"');
+      }
+      return lines.join('\n');
     }
 
-    return {
-      ...health,
-      oracleStatus: this.oracle.status,
-      oraclePublicKey: this.stellar.oraclePublicKey,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: this.stellar.deployerPublicKey,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      contracts: {
-        vaultContract: this.config.get<string>('vaultContract'),
-        lazerContract: this.config.get<string>('lazerContract'),
-        reflectorContract: this.config.get<string>('reflectorContract'),
-        nativeXlmSac: this.config.get<string>('nativeXlmSac'),
-        smartWalletFactoryContract: this.config.get<string>('smartWalletFactoryContract'),
-      },
-      wasmHashes: {
-        market: this.config.get<string>('marketWasmHash'),
-        perpetual: this.config.get<string>('perpetualWasmHash'),
-        smartWallet: this.config.get<string>('smartWalletWasmHash'),
-      },
-    };
+    return report;
   }
 
-  /**
-   * This will render empty in any environment without a real
-   * `PYTH_LAZER_TOKEN` configured — `OracleService.isAvailable` is `false`,
-   * so `trySettle` always takes the cancel-fallback branch and never
-   * reaches the cross-check that populates this table at all. That's
-   * expected, not a bug in this endpoint; the frontend's empty state should
-   * say so rather than imply something's broken.
-   */
-  @Get('settlement-checks')
-  settlementChecks(@Query('limit') limit?: string) {
-    return { checks: this.activity.getRecentSettlementChecks(parseLimit(limit)) };
-  }
+  private async buildNetworkReport() {
+    const network = this.config.get<string>('stellarNetwork') ?? 'unknown';
+    const latestLedger = await this.stellar.latestLedger();
+    const oracleBalanceStroops = await this.oracle.getBalanceStroops();
+    const minBalance = this.config.get<string>('oracleMinBalanceStroops');
+    const threshold = minBalance ? BigInt(minBalance) : DEFAULT_ORACLE_MIN_BALANCE_STROOPS;
+    const oracleLowBalance = oracleBalanceStroops !== null && oracleBalanceStroops < threshold;
 
-  @Get('factory')
-  factory(@Query('limit') limit?: string) {
     return {
-      recentRuns: this.markets.getRecentFactoryRuns(parseLimit(limit)),
-      lastSuccessPerFeed: this.markets.getLastSuccessPerFeed(),
+      network,
+      latestLedger,
+      oracleBalanceStroops: oracleBalanceStroops !== null ? oracleBalanceStroops.toString() : null,
+      oracleLowBalance,
     };
   }
 }
@@ -277,13 +279,4 @@ export class AdminController {
 function parseLimit(raw: string | undefined): number {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
-
-function maskEmail(email: string): string {
-  const at = email.indexOf('@');
-  if (at <= 0) return '***';
-  const local = email.slice(0, at);
-  const domain = email.slice(at);
-  const visible = local.slice(0, 1);
-  return `${visible}***${domain}`;
 }

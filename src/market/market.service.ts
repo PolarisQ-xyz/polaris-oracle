@@ -49,7 +49,6 @@ export interface MarketActionResult {
   outcome: MarketActionOutcome;
   lastError?: string;
 }
-=======
 /**
  * Confirmed live, twice, this session: a timer scheduled to fire exactly at
  * `expiry`/`grace_period_secs` (computed from this process's wall clock)
@@ -73,6 +72,24 @@ const LEDGER_LAG_BUFFER_MS = 8_000;
  * expiry, so `scheduleAt` waits in hops no longer than this.
  */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/**
+ * Interval for the proactive on-chain/off-chain drift detector. Distinct
+ * from the reactive reconciliation that runs around specific events: this
+ * periodically re-reads each tracked market from chain and alerts if the
+ * cached `status`/`lastError` has silently diverged from what the contract
+ * actually reports.
+ */
+const DRIFT_CHECK_INTERVAL_MS = 60_000;
+/**
+ * Spacing between arming each overdue market on boot (#106). Without a
+ * stagger, `onModuleInit` fires `arm()` for every watching/pending market
+ * in the same tick, so a restart with many overdue markets produces a
+ * burst of concurrent RPC reads and settle/cancel submissions that can
+ * trip rate limits or exhaust the RPC connection pool. 2s per market is
+ * short enough that a handful of markets are all armed within seconds,
+ * and long enough to spread the load.
+ */
+const BOOT_ARM_STAGGER_MS = 2_000;
 
 /**
  * Owns the in-memory timer state that drives settlement automation. The
@@ -103,6 +120,8 @@ export class MarketService implements OnModuleInit {
   private readonly settleInFlight = new Set<string>();
   /** Per-market cancel retry attempt counts, cleared on success or terminal state. */
   private readonly cancelAttempts = new Map<string, number>();
+  private driftTimer?: NodeJS.Timeout;
+  private driftCheckInFlight = false;
 
   constructor(
     private readonly repo: MarketRepository,
@@ -120,6 +139,7 @@ export class MarketService implements OnModuleInit {
     metrics.register('polaris_settle_retry', 'Transient settle retries before success or fallback');
     metrics.register('polaris_cancel_fallback_scheduled', 'Times a cancel fallback was scheduled after settle failure');
     metrics.register('polaris_cancel_gave_up', 'Markets whose cancel retries were abandoned after the maximum attempts');
+    metrics.register('polaris_drift_detected', 'Tracked markets whose cached state diverged from on-chain state');
   }
 
   onModuleInit(): void {
@@ -134,6 +154,63 @@ export class MarketService implements OnModuleInit {
           setTimeout(() => this.arm(m), delay);
         }
       }
+    }
+    this.startDriftDetector();
+  }
+
+  /**
+   * Proactive scheduled drift detector: periodically compares each tracked
+   * market's cached `status` against a fresh `get_market()` read and alerts
+   * (via the existing logger/metrics alert path) only when they have silently
+   * diverged. Does not touch the reactive reconciliation paths.
+   */
+  private startDriftDetector(): void {
+    if (this.driftTimer) return;
+    this.driftTimer = setInterval(() => {
+      void this.checkForDrift();
+    }, DRIFT_CHECK_INTERVAL_MS);
+    // Don't keep the process alive solely for the drift timer.
+    if (typeof this.driftTimer.unref === 'function') {
+      this.driftTimer.unref();
+    }
+  }
+
+  private async checkForDrift(): Promise<void> {
+    if (this.driftCheckInFlight) return;
+    this.driftCheckInFlight = true;
+    try {
+      for (const m of this.repo.getAll()) {
+        if (this.isTerminal(m.status)) continue;
+        try {
+          const onChain = await this.stellar.getMarketState(m.contractId);
+          if (!onChain) continue;
+          const onChainStatus = this.mapOnChainStatus(onChain);
+          if (onChainStatus && onChainStatus !== m.status) {
+            this.metrics.inc('polaris_drift_detected');
+            this.logger.warn(
+              `Drift detected for market ${m.contractId}: cached status=${m.status} but on-chain status=${onChainStatus}`,
+            );
+          }
+        } catch (err) {
+          this.logger.debug(`Drift check failed for market ${m.contractId}: ${(err as Error).message}`);
+        }
+      }
+    } finally {
+      this.driftCheckInFlight = false;
+    }
+  }
+
+  private mapOnChainStatus(onChain: { status?: string }): string | undefined {
+    switch (onChain.status) {
+      // `Open` is deliberately unmapped: a cached `watching`/`pending` market
+      // is legitimately Open on-chain, so only terminal states can drift.
+      case 'ResolvedYes':
+      case 'ResolvedNo':
+        return 'settled';
+      case 'Cancelled':
+        return 'cancelled';
+      default:
+        return undefined;
     }
   }
 
