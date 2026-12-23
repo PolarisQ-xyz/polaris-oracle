@@ -95,6 +95,7 @@ export class AdminActivityRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_created_at ON wallet_actions(created_at);
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_wallet_address ON wallet_actions(wallet_address);
+      CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function);
 
       CREATE TABLE IF NOT EXISTS vault_flows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -208,6 +209,39 @@ export class AdminActivityRepository {
         reason: check.reason ?? null,
         createdAt: Date.now(),
       });
+  }
+
+  /**
+   * Record an admin action for the audit trail (issue #176/#271). The
+   * `admin_actions` table is created by the numbered migration in
+   * `schema-migrations.ts`, not by this repository's constructor.
+   */
+  recordAdminAction(action: {
+    action: string;
+    targetContractId?: string;
+    paramsJson?: string;
+    result?: string;
+    ip?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO admin_actions (action, target_contract_id, params_json, result, ip, created_at)
+         VALUES (@action, @targetContractId, @paramsJson, @result, @ip, @createdAt)`,
+      )
+      .run({
+        action: action.action,
+        targetContractId: action.targetContractId ?? null,
+        paramsJson: action.paramsJson ?? null,
+        result: action.result ?? null,
+        ip: action.ip ?? null,
+        createdAt: Date.now(),
+      });
+  }
+
+  getRecentAdminActions(limit: number): AdminActionRow[] {
+    return this.db
+      .prepare(`SELECT * FROM admin_actions ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as AdminActionRow[];
   }
 
   /** Only `buy`/`sell` actually pay a fee (see `apply_fee` in the market contract) — callers must filter, this isn't done implicitly by the table. */

@@ -94,7 +94,12 @@ export class WalletController {
     return { address };
   }
 
-  /** Lets a caller keep polling a submitted tx's confirmation without holding the submit request open — see AuthRelayService.submit's doc comment. */
+  /**
+   * Polls a submitted transaction's confirmation status without holding the
+   * submit request open. `POST /wallets/tx/submit` returns `{ txHash, status:
+   * 'pending' }` as soon as the transaction is accepted by the network; callers
+   * then poll this route until `status` is `'success'` or `'failed'`.
+   */
   @Get('tx/:hash')
   async txStatus(@Param('hash') txHash: string) {
     if (!/^[0-9a-f]{64}$/i.test(txHash)) {
@@ -136,6 +141,6 @@ export class WalletController {
       txHash: result.txHash,
       source: 'passkey',
     });
-    return { txHash: result.txHash };
+    return { txHash: result.txHash, status: 'pending' as const };
   }
 }

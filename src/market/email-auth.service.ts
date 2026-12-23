@@ -17,6 +17,7 @@ export class EmailAuthError extends Error {}
 interface SessionClaims {
   email: string;
   address: string;
+  sessionVersion: number;
 }
 
 /** Session JWTs are signed and verified with exactly this algorithm, issuer, and audience pinned — without pinning, `jwt.verify` accepts any algorithm/issuer/audience the token itself claims, which is how "alg: none" and cross-service token-confusion attacks happen. */
@@ -95,6 +96,13 @@ export class EmailAuthService {
     if (!row) {
       throw new EmailAuthError('No code was requested for this email, or it already expired. Request a new one.');
     }
+    if (Date.now() > row.expires_at) {
+      // Expiry is checked before attempts so a locked-out row is cleared once
+      // its TTL passes instead of rejecting forever: the lockout is
+      // time-bounded, and the next requestCode issues a fresh attempts=0 row.
+      this.repo.deleteCode(normalized);
+      throw new EmailAuthError('This code expired. Request a new one.');
+    }
     const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
     if (row.attempts >= maxAttempts) {
       // Do NOT delete the row here: deleting it would let a caller simply
@@ -103,22 +111,26 @@ export class EmailAuthService {
       // place until it naturally expires.
       throw new EmailAuthError('Too many incorrect attempts. Request a new code once this one expires.');
     }
-    if (Date.now() > row.expires_at) {
-      this.repo.deleteCode(normalized);
-      throw new EmailAuthError('This code expired. Request a new one.');
-    }
     if (!timingSafeEqual(Buffer.from(hashCode(code)), Buffer.from(row.code_hash))) {
       this.repo.incrementAttempts(normalized);
       throw new EmailAuthError('Incorrect code.');
     }
-    this.repo.deleteCode(normalized);
 
+    // Do NOT consume the code before the wallet exists: `getOrCreateWallet`
+    // makes an on-chain `deployWallet` call on first login, and a transient
+    // RPC failure there would otherwise burn a correctly-typed code and force
+    // the user through a new email plus the resend cooldown. The code is
+    // consumed only once the wallet and session are in place.
     const address = await this.getOrCreateWallet(normalized);
     const sessionToken = this.issueSessionToken(normalized, address);
+    const consumed = this.repo.consumeCode(normalized);
+    if (!consumed) {
+      throw new EmailAuthError('This code has already been used. Request a new one.');
+    }
     return { address, sessionToken };
   }
 
-  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, or absent). */
+  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, revoked, or absent). */
   verifySession(token: string | undefined): SessionClaims | null {
     if (!token) return null;
     try {
@@ -127,10 +139,19 @@ export class EmailAuthService {
         issuer: SESSION_JWT_ISSUER,
         audience: SESSION_JWT_AUDIENCE,
       }) as SessionClaims;
-      return { email: claims.email, address: claims.address };
+      const walletRow = this.repo.getWallet(claims.email);
+      if (!walletRow) return null;
+      const currentVersion = walletRow.session_version ?? 0;
+      if (currentVersion !== claims.sessionVersion) return null;
+      return { email: claims.email, address: claims.address, sessionVersion: claims.sessionVersion };
     } catch {
       return null;
     }
+  }
+
+  /** Revokes every existing session for `email` by bumping its session version — tokens minted before the bump fail `verifySession`. */
+  logoutEverywhere(email: string): void {
+    this.repo.bumpSessionVersion(canonicalizeEmail(email));
   }
 
   /** Signs and submits a sponsored contract call on behalf of `email`'s custodial wallet — the email-login equivalent of the frontend's `callAsWallet` + a browser passkey prompt, minus the browser. */
@@ -166,18 +187,61 @@ export class EmailAuthService {
   }
 
   /**
+   * Sends a one-time 6-digit OTP to `email` for key export (step-up auth).
+   * Export codes are purpose-scoped: they are stored separately from sign-in
+   * codes, so a login code can never be replayed as an export code (and vice
+   * versa). Same cooldown, attempt budget, and TTL as sign-in codes.
+   */
+  async requestExportCode(email: string): Promise<void> {
+    const normalized = canonicalizeEmail(email);
+    const existing = this.repo.getCode(normalized, 'export');
+    const cooldownMs = this.config.get<number>('emailCodeResendCooldownSecs')! * 1000;
+    if (existing && Date.now() - existing.created_at < cooldownMs) {
+      const waitSecs = Math.ceil((cooldownMs - (Date.now() - existing.created_at)) / 1000);
+      throw new EmailAuthError(`Please wait ${waitSecs}s before requesting another code.`);
+    }
+    const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
+    if (existing && existing.attempts >= maxAttempts && Date.now() <= existing.expires_at) {
+      const waitSecs = Math.ceil((existing.expires_at - Date.now()) / 1000);
+      throw new EmailAuthError(`Too many incorrect attempts. Try again in ${waitSecs}s.`);
+    }
+
+    const code = randomInt(100_000, 1_000_000).toString();
+    const codeHash = hashCode(code);
+    const ttlMs = this.config.get<number>('emailCodeTtlSecs')! * 1000;
+    this.repo.saveCode(normalized, codeHash, Date.now() + ttlMs, 'export');
+
+    await this.sender.send(
+      normalized,
+      'Your Polaris key export code',
+      `Your key export code is ${code}. It expires in ${Math.round(ttlMs / 60_000)} minutes. If you didn't request this, someone may have access to your session — ignore this email and sign in again.`,
+    );
+  }
+
+  /**
    * Re-authenticated key export — returns the custodial private key so the
    * user can import it into a self-custody wallet (issue #183).
    *
-   * Requires a fresh OTP verification first (the caller must have just
-   * called `verifyCode` and hold a valid session). The key is returned as a
-   * hex-encoded SEC1 DER private key (the same format `generateP256Keypair`
-   * produces) so it can be imported into any secp256r1-capable wallet.
+   * Enforcement (all checked before the key is decrypted):
+   * - The caller must hold a valid session (checked by the controller) AND
+   *   supply `code`, a fresh OTP requested via `requestExportCode` for the
+   *   same email. The code must be unexpired, match, and be of purpose
+   *   `'export'` — a sign-in code is rejected. Wrong codes increment the
+   *   attempt counter; the code is consumed on success.
+   * - At most 3 exports per hour per email (enforced in the repository layer).
    *
-   * Rate-limiting: at most 3 exports per hour per email (enforced in the
-   * repository layer). Each export is audit-logged.
+   * The key is returned as `privateKeyHex`: the raw 32-byte secp256r1 scalar
+   * in lowercase hex (64 hex chars), exactly as `generateP256Keypair`
+   * produces it — NOT a SEC1 DER or PKCS#8 encoding. `format` is always
+   * `'raw-p256-scalar-hex'` so callers can branch on it.
+   *
+   * Every successful export is logged at warn level (email masked) and a
+   * notification email is sent to the account owner.
    */
-  exportPrivateKey(email: string): { privateKeyHex: string; walletAddress: string } {
+  async exportPrivateKey(
+    email: string,
+    code: string | undefined,
+  ): Promise<{ privateKeyHex: string; walletAddress: string; format: 'raw-p256-scalar-hex' }> {
     // Canonicalize here too: sessions issued before the #119 canonicalization
     // carry the raw email (e.g. `jane.doe@gmail.com`), and the repository keys
     // wallets, export rate-limits and audit rows by the canonical form.
@@ -186,13 +250,55 @@ export class EmailAuthService {
     if (!walletRow) {
       throw new EmailAuthError('No wallet found for this email — sign in first.');
     }
+    if (!code) {
+      throw new EmailAuthError('A fresh export code is required. Request one and try again.');
+    }
+    const row = this.repo.getCode(normalized, 'export');
+    if (!row) {
+      throw new EmailAuthError('No export code was requested for this email, or it already expired. Request a new one.');
+    }
+    const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
+    if (row.attempts >= maxAttempts) {
+      throw new EmailAuthError('Too many incorrect attempts. Request a new code once this one expires.');
+    }
+    if (Date.now() > row.expires_at) {
+      this.repo.deleteCode(normalized, 'export');
+      throw new EmailAuthError('This export code expired. Request a new one.');
+    }
+    if (!timingSafeEqual(Buffer.from(hashCode(code)), Buffer.from(row.code_hash))) {
+      this.repo.incrementAttempts(normalized, 'export');
+      throw new EmailAuthError('Incorrect export code.');
+    }
+    this.repo.deleteCode(normalized, 'export');
+
     const recentExports = this.repo.countRecentKeyExports(normalized);
     if (recentExports >= 3) {
       throw new EmailAuthError('Too many key export requests — try again later.');
     }
     const privateKey = decryptAtRest(walletRow.encrypted_private_key, this.config.get<string>('emailWalletEncKeyHex')!);
     this.repo.recordKeyExport(normalized);
-    return { privateKeyHex: privateKey.toString('hex'), walletAddress: walletRow.address };
+    // A key export is a sensitive event: invalidate every existing session so
+    // a leaked token can't keep trading after the user has pulled their key.
+    this.repo.bumpSessionVersion(normalized);
+    this.logger.warn(`custodial private key exported for ${maskEmail(normalized)} (wallet ${walletRow.address})`);
+
+    // Best-effort: the export has already happened, so a mail failure must
+    // not turn a successful export into an error response.
+    try {
+      await this.sender.send(
+        normalized,
+        'Your Polaris wallet key was exported',
+        `The private key for wallet ${walletRow.address} was just exported. If this wasn't you, your session may be compromised — move any funds to a new wallet immediately.`,
+      );
+    } catch (err) {
+      this.logger.warn(`export notification email failed for ${maskEmail(normalized)}: ${(err as Error).message}`);
+    }
+
+    return {
+      privateKeyHex: privateKey.toString('hex'),
+      walletAddress: walletRow.address,
+      format: 'raw-p256-scalar-hex',
+    };
   }
 
   private async getOrCreateWallet(email: string): Promise<string> {
@@ -236,17 +342,29 @@ export class EmailAuthService {
    */
   private issueSessionToken(email: string, address: string): string {
     const ttlSecs = this.config.get<number>('sessionTtlSecs')!;
-    return jwt.sign({ email, address } satisfies SessionClaims, this.config.get<string>('sessionJwtSecret')!, {
-      expiresIn: ttlSecs,
-      algorithm: SESSION_JWT_ALGORITHM,
-      issuer: SESSION_JWT_ISSUER,
-      audience: SESSION_JWT_AUDIENCE,
-    });
+    const sessionVersion = this.repo.getWallet(email)?.session_version ?? 0;
+    return jwt.sign(
+      { email, address, sessionVersion } satisfies SessionClaims,
+      this.config.get<string>('sessionJwtSecret')!,
+      {
+        expiresIn: ttlSecs,
+        algorithm: SESSION_JWT_ALGORITHM,
+        issuer: SESSION_JWT_ISSUER,
+        audience: SESSION_JWT_AUDIENCE,
+      },
+    );
   }
 }
 
 function hashCode(code: string): string {
   return createHash('sha256').update(code).digest('hex');
+}
+
+/** Masks an email for logs: `alice@example.com` → `a***@example.com`. */
+function maskEmail(email: string): string {
+  const at = email.indexOf('@');
+  if (at <= 0) return '***';
+  return `${email[0]}***${email.slice(at)}`;
 }
 
 /**

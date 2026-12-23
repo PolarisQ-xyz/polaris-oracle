@@ -1,4 +1,5 @@
 import { isTransientStellarCliError } from './stellar.service';
+import { extractContractId, sanitizeCliError } from './stellar-cli-utils';
 
 /**
  * Regression for: back-to-back `stellar` CLI calls sharing one source
@@ -34,5 +35,67 @@ describe('isTransientStellarCliError', () => {
         '❌ error: transaction simulation failed: HostError: Error(Contract, #3)\n\nEvent log (newest first):\n   0: [Diagnostic Event] topics:[error, Error(Contract, #3)], data:"escalating Ok(ScErrorType::Contract) frame-exit to Err"',
       ),
     ).toBe(false);
+  });
+});
+
+describe('sanitizeCliError', () => {
+  // Build the fake secret at runtime so no credential-shaped literal lives in the repo.
+  const fakeSecret = ['S', 'A'.repeat(55)].join('');
+
+  it('strips a fake S... secret from both message and stderr', () => {
+    const raw = Object.assign(
+      new Error(
+        `Command failed: stellar contract invoke --source ${fakeSecret} --id CABC123\n❌ error: transaction simulation failed: HostError: Error(Contract, #2)\nstderr mentions ${fakeSecret}`,
+      ),
+      {
+        stderr: `❌ error: transaction simulation failed: HostError: Error(Contract, #2)\nstderr mentions ${fakeSecret}`,
+      },
+    );
+
+    const sanitized = sanitizeCliError(raw);
+
+    expect(sanitized.message).not.toContain(fakeSecret);
+    expect(sanitized.stderr ?? '').not.toContain(fakeSecret);
+    // The contract error code must survive so deployAndInitialize can still
+    // reconcile AlreadyInitialized.
+    expect(sanitized.stderr ?? '').toContain('Error(Contract, #2)');
+  });
+
+  it('keeps the AlreadyInitialized reconciliation signal intact after sanitization', () => {
+    const raw = Object.assign(
+      new Error(
+        `Command failed: stellar contract invoke --source ${fakeSecret} --id CABC123\n❌ error: transaction simulation failed: HostError: Error(Contract, #2)`,
+      ),
+      {
+        stderr: `❌ error: transaction simulation failed: HostError: Error(Contract, #2)\nstderr mentions ${fakeSecret}`,
+      },
+    );
+
+    const sanitized = sanitizeCliError(raw);
+
+    expect(sanitized.stderr ?? '').toContain('Error(Contract, #2)');
+    expect(sanitized.message).not.toContain(fakeSecret);
+  });
+});
+
+describe('extractContractId', () => {
+  const realId = 'C' + 'A'.repeat(55);
+
+  it('picks the real contract id when stdout has a trailing non-id line', () => {
+    const stdout = [
+      '✅ Transaction confirmed',
+      realId,
+      'View on explorer: https://stellar.expert/explorer/testnet/contract/' + realId,
+    ].join('\n');
+
+    expect(extractContractId(stdout)).toBe(realId);
+  });
+
+  it('throws when stdout contains no valid contract id', () => {
+    const stdout = ['✅ Transaction confirmed', 'View on explorer: https://stellar.expert/explorer/testnet'].join(
+      '\n',
+    );
+
+    expect(() => extractContractId(stdout)).toThrow();
   });
 });
