@@ -21,12 +21,38 @@ import { FaucetService } from './faucet.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
 import { EmailAuthService } from './email-auth.service';
 import { AdminGuard } from './admin.guard';
+import { ApiKeyGuard } from './api-key.guard';
+import { ApiKeyRepository } from './api-key.repository';
 import { MarketRepository, MARKETS_DB_PATH } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
 import { EmailAuthRepository } from './email-auth.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
+import { TradeActivityRecorder } from './trade-activity-recorder.service';
 import { databaseProviders } from './database.provider';
 import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sender';
+import { FeatureFlagService } from './feature-flag.service';
+
+const RPC_READ_CACHE_TTL_MS = 3000;
+
+interface RpcReadCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+class RpcReadCache {
+  private readonly entries = new Map<string, RpcReadCacheEntry<unknown>>();
+
+  async getOrLoad<T>(key: string, loader: () => Promise<T>): Promise<T> {
+    const now = Date.now();
+    const cached = this.entries.get(key);
+    if (cached && cached.expiresAt > now) {
+      return cached.value as T;
+    }
+    const value = await loader();
+    this.entries.set(key, { value, expiresAt: Date.now() + RPC_READ_CACHE_TTL_MS });
+    return value;
+  }
+}
 
 @Module({
   controllers: [MarketController, PerpetualController, PriceController, WalletController, EmailAuthController, AdminController, MetricsController],
@@ -45,6 +71,8 @@ import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sen
     WalletDeployRateLimiter,
     EmailAuthService,
     AdminGuard,
+    ApiKeyGuard,
+    ApiKeyRepository,
     MarketRepository,
     PerpetualRepository,
     EmailAuthRepository,
@@ -52,6 +80,7 @@ import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sen
     TradeActivityRecorder,
     ConsoleEmailSender,
     ResendEmailSender,
+    FeatureFlagService,
     {
       provide: MARKETS_DB_PATH,
       useFactory: (config: ConfigService) => config.get<string>('marketsDbFile'),

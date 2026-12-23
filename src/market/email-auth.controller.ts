@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   Post,
   Req,
@@ -16,6 +17,7 @@ import { TradeActivityRecorder } from './trade-activity-recorder.service';
 import { RequestEmailCodeDto } from './dto/request-email-code.dto';
 import { VerifyEmailCodeDto } from './dto/verify-email-code.dto';
 import { EmailTradeDto } from './dto/email-trade.dto';
+import { ExportKeyDto } from './dto/export-key.dto';
 import { messageOf } from './email-auth.message';
 
 const SESSION_COOKIE = 'polaris_session';
@@ -60,9 +62,27 @@ export class EmailAuthController {
     return { address: result.address };
   }
 
+  /**
+   * Clears the session cookie. With `?everywhere=true` (or `{ everywhere: true }`
+   * in the body) it also bumps the wallet's `session_version`, invalidating every
+   * session token previously issued for that email — not just this browser's.
+   */
   @Post('logout')
   @HttpCode(200)
-  logout(@Res({ passthrough: true }) res: Response) {
+  async logout(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Query('everywhere') everywhereQuery?: string,
+    @Body() body?: { everywhere?: boolean },
+  ) {
+    const everywhere =
+      everywhereQuery === 'true' || everywhereQuery === '1' || body?.everywhere === true;
+    if (everywhere) {
+      const session = this.emailAuth.verifySession(readCookie(req, SESSION_COOKIE));
+      if (session) {
+        await this.emailAuth.logoutEverywhere(session.email);
+      }
+    }
     res.clearCookie(SESSION_COOKIE, this.cookieOptions());
     return { ok: true };
   }
@@ -83,7 +103,7 @@ export class EmailAuthController {
     if (!session) {
       throw new UnauthorizedException('session not found or expired — sign in again before trading');
     }
-    let result: { txHash: string; walletAddress: string; status: 'success' | 'pending' };
+    let result: { txHash: string; walletAddress: string };
     try {
       result = await this.emailAuth.signAndSubmitTrade(session.email, dto.contractId, dto.function, dto.args, dto.contractKind);
     } catch (err) {
@@ -103,22 +123,49 @@ export class EmailAuthController {
   }
 
   /**
-   * POST /email/export-key — re-authenticated custodial key export (issue #183).
-   *
-   * Returns the secp256r1 private key as a hex-encoded SEC1 DER bytes so the
-   * user can import it into any P-256-capable self-custody wallet.
-   * Rate-limited to 3 requests per hour; every export is audit-logged.
+   * POST /email/export-key/request — sends a fresh, export-purpose OTP to the
+   * signed-in session's email address. The code is purpose-scoped, so a login
+   * code cannot be replayed here (issue #291).
    */
-  @Post('export-key')
+  @Post('export-key/request')
   @HttpCode(200)
-  exportKey(@Req() req: Request) {
+  async requestExportKeyCode(@Req() req: Request) {
     const session = this.emailAuth.verifySession(readCookie(req, SESSION_COOKIE));
     if (!session) {
       throw new UnauthorizedException('not signed in');
     }
-    let result: { privateKeyHex: string; walletAddress: string };
     try {
-      result = this.emailAuth.exportPrivateKey(session.email);
+      await this.emailAuth.requestExportCode(session.email);
+    } catch (err) {
+      throw new BadRequestException(messageOf(err));
+    }
+    return { sent: true };
+  }
+
+  /**
+   * POST /email/export-key — re-authenticated custodial key export (issue #183).
+   *
+   * Requires a valid session cookie AND a fresh, unexpired, export-purpose OTP
+   * supplied as `{ code }` (requested via POST /email/export-key/request). A
+   * login OTP is rejected. Rate-limited to 3 requests per hour; every export is
+   * audit-logged and triggers a notification email (issue #291).
+   *
+   * Returns the secp256r1 private key as a raw 32-byte scalar encoded as hex
+   * (`format: 'raw-p256-scalar-hex'`), not a SEC1 DER key (issue #293).
+   * Responses are marked non-cacheable (issue #292).
+   */
+  @Post('export-key')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @Header('Pragma', 'no-cache')
+  async exportKey(@Req() req: Request, @Body() dto: ExportKeyDto) {
+    const session = this.emailAuth.verifySession(readCookie(req, SESSION_COOKIE));
+    if (!session) {
+      throw new UnauthorizedException('not signed in');
+    }
+    let result: { privateKeyHex: string; walletAddress: string; format: string };
+    try {
+      result = await this.emailAuth.exportPrivateKey(session.email, dto.code);
     } catch (err) {
       throw new BadRequestException(messageOf(err));
     }
@@ -129,7 +176,7 @@ export class EmailAuthController {
     return {
       httpOnly: true,
       secure: this.config.get<boolean>('cookieSecure')!,
-      sameSite: this.config.get<'none' | 'lax'>('cookieSameSite')!,
+      sameSite: this.config.get<'none' | 'lax' | 'strict'>('cookieSameSite')!,
       maxAge: this.config.get<number>('sessionTtlSecs')! * 1000,
       path: '/',
     };

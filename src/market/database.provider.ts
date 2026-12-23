@@ -16,6 +16,19 @@ export const MARKETS_DB_PATH = Symbol('MARKETS_DB_PATH');
 export const DATABASE = Symbol('DATABASE');
 
 /**
+ * Rate-limit tiers for partner/integrator API keys. `default` mirrors the
+ * anonymous per-IP limits so callers without a key see unchanged behavior.
+ */
+export type ApiKeyTier = 'default' | 'partner';
+
+export interface ApiKeyRecord {
+  id: string;
+  keyHash: string;
+  tier: ApiKeyTier;
+  createdAt: string;
+}
+
+/**
  * The single place a SQLite connection is opened: resolves the path,
  * creates the directory, and applies the pragmas. better-sqlite3 is
  * synchronous, so one connection serves every repository.
@@ -28,6 +41,14 @@ export function openDatabase(path: string): Database.Database {
   db.pragma('journal_mode = WAL');
   db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id TEXT PRIMARY KEY,
+      key_hash TEXT NOT NULL UNIQUE,
+      tier TEXT NOT NULL DEFAULT 'default',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
   return db;
 }
 

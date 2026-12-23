@@ -8,6 +8,32 @@ import { AppLoggerService } from './logger.service';
 import { resolveCorsOrigins } from './cors-origins';
 import { RequestLoggerInterceptor } from './request-logger.interceptor';
 
+// Rolling uptime history for the public GET /status surface (#58).
+// Each entry records the outcome of a health probe so the status endpoint can
+// report a rolling uptime percentage without duplicating probe logic.
+interface UptimeSample {
+  timestamp: string;
+  healthy: boolean;
+}
+
+const UPTIME_WINDOW_MS = 24 * 60 * 60 * 1000;
+const uptimeSamples: UptimeSample[] = [];
+
+function recordUptimeSample(healthy: boolean): void {
+  const now = Date.now();
+  uptimeSamples.push({ timestamp: new Date(now).toISOString(), healthy });
+  const cutoff = now - UPTIME_WINDOW_MS;
+  while (uptimeSamples.length > 0 && Date.parse(uptimeSamples[0].timestamp) < cutoff) {
+    uptimeSamples.shift();
+  }
+}
+
+function computeUptimePercent(): number | null {
+  if (uptimeSamples.length === 0) return null;
+  const healthy = uptimeSamples.filter((s) => s.healthy).length;
+  return Math.round((healthy / uptimeSamples.length) * 10000) / 100;
+}
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { logger: new AppLoggerService() });
   app.useGlobalPipes(
@@ -61,6 +87,33 @@ async function bootstrap() {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
     next();
+  });
+
+  // Public status surface (#58): no auth guard. Summarizes current health and
+  // rolling uptime history, fed by the same health-check infrastructure as
+  // /health rather than duplicating probes.
+  const expressApp = app.getHttpAdapter().getInstance();
+  expressApp.get('/status', async (_req: Request, res: Response) => {
+    let healthy = false;
+    try {
+      const healthUrl = `http://127.0.0.1:${Number(process.env.PORT ?? 3000)}/health`;
+      const response = await fetch(healthUrl);
+      healthy = response.ok;
+    } catch {
+      healthy = false;
+    }
+    recordUptimeSample(healthy);
+    res.status(healthy ? 200 : 503).json({
+      status: healthy ? 'ok' : 'degraded',
+      healthy,
+      checkedAt: new Date().toISOString(),
+      uptime: {
+        windowMs: UPTIME_WINDOW_MS,
+        samples: uptimeSamples.length,
+        percent: computeUptimePercent(),
+        history: uptimeSamples,
+      },
+    });
   });
 
   const port = Number(process.env.PORT ?? 3000);
