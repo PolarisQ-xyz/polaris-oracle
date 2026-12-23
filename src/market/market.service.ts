@@ -270,6 +270,10 @@ export class MarketService implements OnModuleInit {
         this.metrics.inc('polaris_settle_success');
         return;
       } catch (err) {
+        // Any rejection from `stellar.settle` — including a missing tx hash
+        // (see StellarService.txHashOf) — is an ordinary settle failure: try
+        // to reconcile against chain state first, then retry or fall back to
+        // the cancel backstop. No error type is special-cased here.
         const message = (err as Error).message;
         if (await this.reconcileWithChain(m)) return;
         if (attempt < settleRetryAttempts) {

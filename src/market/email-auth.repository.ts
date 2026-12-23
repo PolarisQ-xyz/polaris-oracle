@@ -84,7 +84,12 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
     return this.purgeExpiredCodes(now);
   }
 
-  /** Note: `attempts` is deliberately left out of the ON CONFLICT update — a resend must not reset the guess counter, or an attacker could refresh their attempt budget just by requesting a new code. */
+  /**
+   * Note: `attempts` is preserved on a resend while the previous row is still
+   * live, so an attacker cannot refresh their guess budget just by requesting a
+   * new code (#118). Once the previous row has expired, the counter resets to 0
+   * so a lockout is time-bounded rather than permanent (#290).
+   */
   saveCode(email: string, codeHash: string, expiresAt: number): void {
     this.db
       .prepare(
@@ -93,6 +98,10 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
          ON CONFLICT(email) DO UPDATE SET
            code_hash = excluded.code_hash,
            expires_at = excluded.expires_at,
+           attempts = CASE
+             WHEN email_login_codes.expires_at < excluded.created_at THEN 0
+             ELSE email_login_codes.attempts
+           END,
            created_at = excluded.created_at`,
       )
       .run({ email, codeHash, expiresAt, createdAt: Date.now() });
