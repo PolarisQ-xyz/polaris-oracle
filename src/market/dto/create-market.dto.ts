@@ -1,4 +1,4 @@
-import { IsInt, IsNumberString, IsPositive, Max, Min } from 'class-validator';
+import { IsInt, IsNumberString, IsOptional, IsPositive, IsString, Max, Min } from 'class-validator';
 
 export class CreateMarketDto {
   /** Strike price in whole US cents, e.g. 15000000 = $150,000.00. */
@@ -33,4 +33,13 @@ export class CreateMarketDto {
   /** Collateral pulled from the oracle keypair to seed the AMM pool, in stroops. */
   @IsNumberString()
   initialLiquidityStroops!: string;
+
+  /**
+   * Optional MarketTemplate id. When provided, the template's default values
+   * prefill the repeatable fields above; any field explicitly supplied in the
+   * request takes precedence over the template default.
+   */
+  @IsOptional()
+  @IsString()
+  templateId?: string;
 }

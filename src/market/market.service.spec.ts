@@ -169,6 +169,52 @@ describe('MarketService — settlement orchestration', () => {
     }
   });
 
+  it('calls oracle.waitForUpdate exactly settleRetryAttempts times on repeated failure, then falls through to cancel (#267)', async () => {
+    // Regression for #267: with settleRetryAttempts left undefined by the
+    // config factory, the retry loop body never ran at all, so trySettle
+    // returned without settling, persisting, or scheduling a cancel
+    // fallback. Here the config supplies a defined retry count and a
+    // persistent oracle failure must be retried exactly that many times
+    // before the cancel backstop takes over.
+    jest.useFakeTimers();
+    try {
+      const repo = makeRepo();
+      const stellar = {
+        settle: jest.fn(),
+        cancel: jest.fn().mockResolvedValue('CANCELTX'),
+        getMarketState: jest.fn().mockResolvedValue({ status: 'Open' }),
+      };
+      const oracle = {
+        isAvailable: true,
+        waitForUpdate: jest.fn().mockRejectedValue(new Error('oracle unavailable')),
+      };
+      const config = {
+        get: jest.fn((key: string) => {
+          const values: Record<string, unknown> = {
+            settleRetryAttempts: 3,
+            settleRetryDelayMs: 75_000,
+            settleTimeoutMs: 30_000,
+            reconcileReadAttempts: 3,
+            ledgerLagBufferMs: 8_000,
+          };
+          return values[key];
+        }),
+      } as unknown as ConfigService;
+      const svc = new MarketService(repo, stellar as any, oracle as any, config, new MarketEvents(), makeActivity());
+
+      const m = sample({ gracePeriodSecs: 60 });
+      svc.watch(m);
+      await jest.advanceTimersByTimeAsync(300_000);
+
+      expect(oracle.waitForUpdate).toHaveBeenCalledTimes(3); // settleRetryAttempts
+      expect(stellar.settle).not.toHaveBeenCalled();
+      expect(stellar.cancel).toHaveBeenCalledWith('CCONTRACT1');
+      expect(svc.get(m.contractId)?.status).toBe('cancelled');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('recovers from a transient settle failure on retry instead of falling straight to cancel', async () => {
     // The whole reason trySettle retries at all now: a blip that clears up
     // on its own (e.g. a Reflector staleness window that rolls forward)
@@ -365,6 +411,158 @@ describe('MarketService — settlement orchestration', () => {
     expect(svc.get(m.contractId)?.settleTxHash).toBe('RETRYTX');
   });
 
+  it('retries the Reflector-only settle path and recovers on the third attempt (#302)', async () => {
+    jest.useFakeTimers();
+    try {
+      const repo = makeRepo();
+      const stellar = {
+        settle: jest.fn(),
+        cancel: jest.fn(),
+        settleViaReflector: jest
+          .fn()
+          .mockRejectedValueOnce(new Error('reflector stale'))
+          .mockRejectedValueOnce(new Error('reflector stale'))
+          .mockResolvedValueOnce('REFLECTORTX'),
+        getMarketState: jest.fn().mockRejectedValue(new Error('rpc down')),
+      };
+      const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+
+      const m = sample({ gracePeriodSecs: 3600 });
+      svc.watch(m);
+      // Two 75s inter-attempt delays plus reconcileWithChain's own read-retry
+      // overhead after each failure.
+      await jest.advanceTimersByTimeAsync(300_000);
+
+      expect(stellar.settleViaReflector).toHaveBeenCalledTimes(3);
+      expect(stellar.settle).not.toHaveBeenCalled();
+      expect(svc.get(m.contractId)?.status).toBe('settled');
+      expect(svc.get(m.contractId)?.settleTxHash).toBe('REFLECTORTX');
+      expect(stellar.cancel).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('persists pending + lastError when the Reflector-only settle exhausts its retries (#303)', async () => {
+    jest.useFakeTimers();
+    try {
+      const repo = makeRepo();
+      const stellar = {
+        settle: jest.fn(),
+        cancel: jest.fn().mockResolvedValue('CANCELTX'),
+        settleViaReflector: jest.fn().mockRejectedValue(new Error('reflector stale')),
+        getMarketState: jest.fn().mockRejectedValue(new Error('rpc down')),
+      };
+      const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+
+      const m = sample({ gracePeriodSecs: 3600 });
+      svc.watch(m);
+      await jest.advanceTimersByTimeAsync(300_000);
+
+      expect(stellar.settleViaReflector).toHaveBeenCalledTimes(3);
+      const stored = svc.get(m.contractId);
+      expect(stored?.status).toBe('pending');
+      expect(stored?.lastError).toMatch(/reflector stale/);
+      expect(stellar.cancel).not.toHaveBeenCalled(); // fallback scheduled, not yet fired
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('backs off cancel retries exponentially, then gives up and records a metric (#304)', async () => {
+    jest.useFakeTimers();
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+    try {
+      const repo = makeRepo();
+      const stellar = {
+        settle: jest.fn(),
+        cancel: jest.fn().mockRejectedValue(new Error('contract-level rejection')),
+        getMarketState: jest.fn().mockResolvedValue({ status: 'Open' }),
+      };
+      const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+
+      const m = sample({ status: 'pending' });
+      repo.upsert(m);
+
+      await svc.triggerCancel(m.contractId);
+      expect(stellar.cancel).toHaveBeenCalledTimes(1);
+
+      // Collect the delays of the retry timers scheduled after each failure.
+      const retryDelays = setTimeoutSpy.mock.calls
+        .map((call) => Number(call[1] ?? 0))
+        .filter((delay) => delay >= 60_000);
+      expect(retryDelays.length).toBeGreaterThan(0);
+      for (let i = 1; i < retryDelays.length; i++) {
+        expect(retryDelays[i]).toBeGreaterThanOrEqual(retryDelays[i - 1]);
+      }
+      expect(Math.max(...retryDelays)).toBeLessThanOrEqual(60 * 60 * 1000);
+
+      // Drive the clock far enough for every scheduled retry to fire.
+      await jest.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+
+      const stored = svc.get(m.contractId);
+      expect(stored?.status).toBe('pending');
+      expect(stored?.lastError).toMatch(/gave up after \d+ attempts: .*contract-level rejection/);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not retry a permanent contract error on cancel (#304)', async () => {
+    jest.useFakeTimers();
+    try {
+      const repo = makeRepo();
+      const stellar = {
+        settle: jest.fn(),
+        cancel: jest.fn().mockRejectedValue(new Error('Error(Contract, #12)')),
+        getMarketState: jest.fn().mockResolvedValue({ status: 'Open' }),
+      };
+      const oracle = { isAvailable: true, waitForUpdate: jest.fn() };
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+
+      const m = sample({ status: 'pending' });
+      repo.upsert(m);
+
+      await svc.triggerCancel(m.contractId);
+      await jest.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+
+      expect(stellar.cancel).toHaveBeenCalledTimes(1);
+      expect(svc.get(m.contractId)?.status).toBe('pending');
+      expect(svc.get(m.contractId)?.lastError).toMatch(/Error\(Contract, #12\)/);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('triggerSettle/triggerCancel report the real outcome (#305)', async () => {
+    const repo = makeRepo();
+    const stellar = {
+      settle: jest.fn().mockResolvedValue('TXHASH1'),
+      cancel: jest.fn().mockRejectedValue(new Error('cancel rejected')),
+      getMarketState: jest.fn().mockResolvedValue({ status: 'Open' }),
+    };
+    const oracle = {
+      isAvailable: true,
+      waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('x'), priceCents: undefined }),
+    };
+    const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+
+    const settleMarket = sample({ contractId: 'CSETTLE', status: 'pending' });
+    repo.upsert(settleMarket);
+    const settleOutcome = await svc.triggerSettle(settleMarket.contractId);
+    expect(settleOutcome).toBe('settled');
+
+    const cancelMarket = sample({ contractId: 'CCANCEL', status: 'pending' });
+    repo.upsert(cancelMarket);
+    const cancelOutcome = await svc.triggerCancel(cancelMarket.contractId);
+    expect(cancelOutcome).toBe('failed');
+    expect(svc.get(cancelMarket.contractId)?.lastError).toMatch(/cancel rejected/);
+  });
+
   it('re-arms timers for markets still open on module init (process restart recovery)', () => {
     jest.useFakeTimers(); // a real ~1hr setTimeout here would otherwise leak past this test
     try {
@@ -488,6 +686,57 @@ describe('MarketService — settlement orchestration', () => {
       await jest.advanceTimersByTimeAsync(THIRTY_DAYS_MS);
       expect(stellar.settle).toHaveBeenCalledTimes(1);
       expect(svc.get(m.contractId)?.status).toBe('settled');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('arms N overdue markets present on boot BOOT_ARM_STAGGER_MS apart (#106)', async () => {
+    jest.useFakeTimers();
+    try {
+      const BOOT_ARM_STAGGER_MS = 2_000;
+      const repo = makeRepo();
+      const stellar = { settle: jest.fn().mockResolvedValue('TXHASH1'), cancel: jest.fn() };
+      const oracle = {
+        isAvailable: true,
+        waitForUpdate: jest.fn().mockResolvedValue({ payload: Buffer.from('payload'), priceCents: undefined }),
+      };
+
+      // Three markets that all expired well before boot, each with a long
+      // grace period so none of them can be cancelled during the window
+      // under test.
+      const overdue = ['COVERDUE1', 'COVERDUE2', 'COVERDUE3'].map((contractId) =>
+        sample({ contractId, gracePeriodSecs: 3600, status: 'watching' }),
+      );
+      overdue.forEach((m) => repo.upsert(m));
+
+      const svc = new MarketService(repo, stellar as any, oracle as any, {} as ConfigService, new MarketEvents(), makeActivity());
+      svc.onModuleInit();
+
+      // The first overdue market is armed immediately.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(stellar.settle).toHaveBeenCalledTimes(1);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE1', Buffer.from('payload'));
+
+      // One millisecond short of the stagger interval: still only one armed.
+      await jest.advanceTimersByTimeAsync(BOOT_ARM_STAGGER_MS - 1);
+      expect(stellar.settle).toHaveBeenCalledTimes(1);
+
+      // At the stagger interval the second market arms.
+      await jest.advanceTimersByTimeAsync(1);
+      expect(stellar.settle).toHaveBeenCalledTimes(2);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE2', Buffer.from('payload'));
+
+      // The third arms one more stagger interval later.
+      await jest.advanceTimersByTimeAsync(BOOT_ARM_STAGGER_MS - 1);
+      expect(stellar.settle).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(stellar.settle).toHaveBeenCalledTimes(3);
+      expect(stellar.settle).toHaveBeenLastCalledWith('COVERDUE3', Buffer.from('payload'));
+
+      expect(svc.get('COVERDUE1')?.status).toBe('settled');
+      expect(svc.get('COVERDUE2')?.status).toBe('settled');
+      expect(svc.get('COVERDUE3')?.status).toBe('settled');
     } finally {
       jest.useRealTimers();
     }

@@ -8,6 +8,41 @@ import { runMigrations } from './schema-migrations';
 
 export { MARKETS_DB_PATH } from './database.provider';
 
+export interface PriceCheckpointRow {
+  id: number;
+  contractId: string;
+  priceCents: string;
+  recordedAt: number;
+}
+
+export type TradeEventType = 'buy' | 'sell' | 'split' | 'merge' | 'transfer';
+
+export interface TradeEventRow {
+  id: number;
+  contractId: string;
+  eventType: TradeEventType;
+  trader: string | null;
+  amount: string | null;
+  priceCents: string | null;
+  txHash: string | null;
+  ledger: number | null;
+  payload: string | null;
+  recordedAt: number;
+}
+
+export type FeatureFlagName = 'hermes_fallback' | 'email_notifications';
+
+export interface FeatureFlag {
+  name: FeatureFlagName;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+const DEFAULT_FEATURE_FLAGS: Record<FeatureFlagName, boolean> = {
+  hermes_fallback: false,
+  email_notifications: false,
+};
+
 @Injectable()
 export class MarketRepository {
   constructor(@Inject(DATABASE) private readonly db: Database.Database) {
@@ -34,6 +69,31 @@ export class MarketRepository {
         at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS factory_runs_feed_id ON factory_runs (feed_id, at DESC);
+      CREATE TABLE IF NOT EXISTS price_checkpoints (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contract_id TEXT NOT NULL,
+        price_cents TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS price_checkpoints_contract_id ON price_checkpoints (contract_id, recorded_at DESC);
+      CREATE TABLE IF NOT EXISTS trade_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contract_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        trader TEXT,
+        amount TEXT,
+        price_cents TEXT,
+        tx_hash TEXT,
+        ledger INTEGER,
+        payload TEXT,
+        recorded_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS trade_events_contract_id ON trade_events (contract_id, recorded_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS feature_flags (
+        name TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     runMigrations(this.db);
     const columns = this.db.prepare(`PRAGMA table_info(markets)`).all() as { name: string }[];
@@ -160,6 +220,102 @@ export class MarketRepository {
     return rows.map(rowToMarket);
   }
 
+  recordPriceCheckpoint(checkpoint: { contractId: string; priceCents: string; recordedAt?: number }): void {
+    this.db
+      .prepare(
+        `INSERT INTO price_checkpoints (contract_id, price_cents, recorded_at)
+         VALUES (@contractId, @priceCents, @recordedAt)`,
+      )
+      .run({
+        contractId: checkpoint.contractId,
+        priceCents: checkpoint.priceCents,
+        recordedAt: checkpoint.recordedAt ?? Date.now(),
+      });
+  }
+
+  getPriceCheckpoints(contractId: string, limit = 500): PriceCheckpointRow[] {
+    const cap = Math.min(limit, 5000);
+    const rows = this.db
+      .prepare(
+        `SELECT id, contract_id, price_cents, recorded_at
+         FROM price_checkpoints
+         WHERE contract_id = ?
+         ORDER BY recorded_at ASC
+         LIMIT ?`,
+      )
+      .all(contractId, cap) as any[];
+    return rows.map((row) => ({
+      id: row.id,
+      contractId: row.contract_id,
+      priceCents: row.price_cents,
+      recordedAt: row.recorded_at,
+    }));
+  }
+
+  recordTradeEvent(event: {
+    contractId: string;
+    eventType: TradeEventType;
+    trader?: string;
+    amount?: string;
+    priceCents?: string;
+    txHash?: string;
+    ledger?: number;
+    payload?: string;
+    recordedAt?: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO trade_events (contract_id, event_type, trader, amount, price_cents, tx_hash, ledger, payload, recorded_at)
+         VALUES (@contractId, @eventType, @trader, @amount, @priceCents, @txHash, @ledger, @payload, @recordedAt)`,
+      )
+      .run({
+        contractId: event.contractId,
+        eventType: event.eventType,
+        trader: event.trader ?? null,
+        amount: event.amount ?? null,
+        priceCents: event.priceCents ?? null,
+        txHash: event.txHash ?? null,
+        ledger: event.ledger ?? null,
+        payload: event.payload ?? null,
+        recordedAt: event.recordedAt ?? Date.now(),
+      });
+  }
+
+  getTradeEvents(
+    contractId: string,
+    opts: { limit?: number; before?: number } = {},
+  ): TradeEventRow[] {
+    const { limit = 50, before } = opts;
+    const cap = Math.min(limit, 500);
+    const conditions = ['contract_id = ?'];
+    const params: unknown[] = [contractId];
+    if (before !== undefined) {
+      conditions.push('id < ?');
+      params.push(before);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT id, contract_id, event_type, trader, amount, price_cents, tx_hash, ledger, payload, recorded_at
+         FROM trade_events
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY recorded_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(...params, cap) as any[];
+    return rows.map((row) => ({
+      id: row.id,
+      contractId: row.contract_id,
+      eventType: row.event_type,
+      trader: row.trader,
+      amount: row.amount,
+      priceCents: row.price_cents,
+      txHash: row.tx_hash,
+      ledger: row.ledger,
+      payload: row.payload,
+      recordedAt: row.recorded_at,
+    }));
+  }
+
   recordFactoryRun(run: {
     feedId: number;
     outcome: 'created' | 'skipped' | 'failed';
@@ -200,6 +356,45 @@ export class MarketRepository {
          FROM factory_runs WHERE outcome = 'created' GROUP BY feed_id`,
       )
       .all() as any[];
+  }
+
+  isFeatureEnabled(name: FeatureFlagName): boolean {
+    const row = this.db
+      .prepare(`SELECT enabled FROM feature_flags WHERE name = ?`)
+      .get(name) as { enabled: number } | undefined;
+    if (!row) {
+      return DEFAULT_FEATURE_FLAGS[name] ?? false;
+    }
+    return row.enabled === 1;
+  }
+
+  setFeatureFlag(name: FeatureFlagName, enabled: boolean): FeatureFlag {
+    const updatedAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO feature_flags (name, enabled, updated_at)
+         VALUES (@name, @enabled, @updatedAt)
+         ON CONFLICT(name) DO UPDATE SET
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run({ name, enabled: enabled ? 1 : 0, updatedAt });
+    return { name, enabled, updatedAt };
+  }
+
+  listFeatureFlags(): FeatureFlag[] {
+    const rows = this.db
+      .prepare(`SELECT name, enabled, updated_at FROM feature_flags`)
+      .all() as { name: FeatureFlagName; enabled: number; updated_at: number }[];
+    const stored = new Map(rows.map((r) => [r.name, r]));
+    return (Object.keys(DEFAULT_FEATURE_FLAGS) as FeatureFlagName[]).map((name) => {
+      const row = stored.get(name);
+      return {
+        name,
+        enabled: row ? row.enabled === 1 : DEFAULT_FEATURE_FLAGS[name],
+        updatedAt: row ? row.updated_at : 0,
+      };
+    });
   }
 
   onModuleDestroy(): void {

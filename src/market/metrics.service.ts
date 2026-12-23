@@ -18,6 +18,13 @@ export class MetricsService {
   private readonly help = new Map<string, string>();
   private readonly startMs = Date.now();
 
+  constructor() {
+    this.register(
+      'polaris_cancel_gave_up',
+      'Markets whose automatic cancel retries were abandoned after the maximum attempts',
+    );
+  }
+
   register(name: string, description: string) {
     this.help.set(name, description);
     if (!this.counters.has(name)) this.counters.set(name, 0);

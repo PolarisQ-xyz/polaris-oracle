@@ -27,6 +27,29 @@ const RECONCILE_READ_RETRY_DELAY_MS = 750;
 const SETTLE_RETRY_ATTEMPTS = 3;
 const SETTLE_RETRY_DELAY_MS = 75_000;
 /**
+ * Cancel retries used to re-schedule at a fixed interval forever, with no
+ * attempt counter, backoff, or ceiling — a permanently failing cancel (old
+ * wasm, contract-level rejection, out-of-funds fee payer) would retry for
+ * the life of the process, costing a simulation (and possibly a fee) each
+ * time and looking identical to a market about to recover. Retries now back
+ * off exponentially from `CANCEL_RETRY_DELAY_MS` up to `CANCEL_RETRY_MAX_DELAY_MS`,
+ * and stop after `CANCEL_RETRY_MAX_ATTEMPTS` with a metric and a clear
+ * `lastError` so an operator knows to step in.
+ */
+const CANCEL_RETRY_DELAY_MS = 60_000;
+const CANCEL_RETRY_MAX_DELAY_MS = 60 * 60 * 1000;
+const CANCEL_RETRY_MAX_ATTEMPTS = 6;
+/** Matches Soroban contract errors surfaced as `Error(Contract, #N)` — retrying these can never succeed. */
+const PERMANENT_CONTRACT_ERROR_RE = /Error\(Contract,\s*#\d+\)/;
+
+export type SettleOutcome = 'settled' | 'failed' | 'skipped';
+export type CancelOutcome = 'cancelled' | 'failed' | 'skipped';
+export type MarketActionOutcome = SettleOutcome | CancelOutcome;
+export interface MarketActionResult {
+  outcome: MarketActionOutcome;
+  lastError?: string;
+}
+/**
  * Confirmed live, twice, this session: a timer scheduled to fire exactly at
  * `expiry`/`grace_period_secs` (computed from this process's wall clock)
  * can beat the chain to it — the contract checks `now >= ...` against the
@@ -49,6 +72,24 @@ const LEDGER_LAG_BUFFER_MS = 8_000;
  * expiry, so `scheduleAt` waits in hops no longer than this.
  */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/**
+ * Interval for the proactive on-chain/off-chain drift detector. Distinct
+ * from the reactive reconciliation that runs around specific events: this
+ * periodically re-reads each tracked market from chain and alerts if the
+ * cached `status`/`lastError` has silently diverged from what the contract
+ * actually reports.
+ */
+const DRIFT_CHECK_INTERVAL_MS = 60_000;
+/**
+ * Spacing between arming each overdue market on boot (#106). Without a
+ * stagger, `onModuleInit` fires `arm()` for every watching/pending market
+ * in the same tick, so a restart with many overdue markets produces a
+ * burst of concurrent RPC reads and settle/cancel submissions that can
+ * trip rate limits or exhaust the RPC connection pool. 2s per market is
+ * short enough that a handful of markets are all armed within seconds,
+ * and long enough to spread the load.
+ */
+const BOOT_ARM_STAGGER_MS = 2_000;
 
 /**
  * Mirrors the bounds enforced by `contracts/market::initialize` so an admin
@@ -105,6 +146,10 @@ export class MarketService implements OnModuleInit {
    * both entry points (`arm`'s scheduled fire and `triggerSettle`).
    */
   private readonly settleInFlight = new Set<string>();
+  /** Per-market cancel retry attempt counts, cleared on success or terminal state. */
+  private readonly cancelAttempts = new Map<string, number>();
+  private driftTimer?: NodeJS.Timeout;
+  private driftCheckInFlight = false;
 
   constructor(
     private readonly repo: MarketRepository,
@@ -121,6 +166,8 @@ export class MarketService implements OnModuleInit {
     metrics.register('polaris_cancel_failure', 'Cancel attempts that failed');
     metrics.register('polaris_settle_retry', 'Transient settle retries before success or fallback');
     metrics.register('polaris_cancel_fallback_scheduled', 'Times a cancel fallback was scheduled after settle failure');
+    metrics.register('polaris_cancel_gave_up', 'Markets whose cancel retries were abandoned after the maximum attempts');
+    metrics.register('polaris_drift_detected', 'Tracked markets whose cached state diverged from on-chain state');
   }
 
   onModuleInit(): void {
@@ -135,6 +182,63 @@ export class MarketService implements OnModuleInit {
           setTimeout(() => this.arm(m), delay);
         }
       }
+    }
+    this.startDriftDetector();
+  }
+
+  /**
+   * Proactive scheduled drift detector: periodically compares each tracked
+   * market's cached `status` against a fresh `get_market()` read and alerts
+   * (via the existing logger/metrics alert path) only when they have silently
+   * diverged. Does not touch the reactive reconciliation paths.
+   */
+  private startDriftDetector(): void {
+    if (this.driftTimer) return;
+    this.driftTimer = setInterval(() => {
+      void this.checkForDrift();
+    }, DRIFT_CHECK_INTERVAL_MS);
+    // Don't keep the process alive solely for the drift timer.
+    if (typeof this.driftTimer.unref === 'function') {
+      this.driftTimer.unref();
+    }
+  }
+
+  private async checkForDrift(): Promise<void> {
+    if (this.driftCheckInFlight) return;
+    this.driftCheckInFlight = true;
+    try {
+      for (const m of this.repo.getAll()) {
+        if (this.isTerminal(m.status)) continue;
+        try {
+          const onChain = await this.stellar.getMarketState(m.contractId);
+          if (!onChain) continue;
+          const onChainStatus = this.mapOnChainStatus(onChain);
+          if (onChainStatus && onChainStatus !== m.status) {
+            this.metrics.inc('polaris_drift_detected');
+            this.logger.warn(
+              `Drift detected for market ${m.contractId}: cached status=${m.status} but on-chain status=${onChainStatus}`,
+            );
+          }
+        } catch (err) {
+          this.logger.debug(`Drift check failed for market ${m.contractId}: ${(err as Error).message}`);
+        }
+      }
+    } finally {
+      this.driftCheckInFlight = false;
+    }
+  }
+
+  private mapOnChainStatus(onChain: { status?: string }): string | undefined {
+    switch (onChain.status) {
+      // `Open` is deliberately unmapped: a cached `watching`/`pending` market
+      // is legitimately Open on-chain, so only terminal states can drift.
+      case 'ResolvedYes':
+      case 'ResolvedNo':
+        return 'settled';
+      case 'Cancelled':
+        return 'cancelled';
+      default:
+        return undefined;
     }
   }
 
@@ -233,16 +337,16 @@ export class MarketService implements OnModuleInit {
   }
 
   /** Admin manual retry — used when auto-settlement failed and an operator wants to force another attempt. */
-  async triggerSettle(contractId: string): Promise<void> {
+  async triggerSettle(contractId: string): Promise<MarketActionResult> {
     const m = this.repo.getById(contractId);
     if (!m) throw new Error(`unknown market ${contractId}`);
-    await this.trySettle(m);
+    return this.trySettle(m);
   }
 
-  async triggerCancel(contractId: string): Promise<void> {
+  async triggerCancel(contractId: string): Promise<MarketActionResult> {
     const m = this.repo.getById(contractId);
     if (!m) throw new Error(`unknown market ${contractId}`);
-    await this.tryCancel(m);
+    return this.tryCancel(m);
   }
 
   /**
@@ -279,58 +383,352 @@ export class MarketService implements OnModuleInit {
     }
   }
 
-  private scheduleAt(
-    timers: Map<string, NodeJS.Timeout>,
-    contractId: string,
-    targetMs: number,
-    fn: () => void,
-  ): void {
-    const delay = Math.max(0, targetMs - Date.now());
-    if (delay > MAX_TIMER_DELAY_MS) {
-      const t = setTimeout(() => this.scheduleAt(timers, contractId, targetMs, fn), MAX_TIMER_DELAY_MS);
-      timers.set(contractId, t);
-      return;
-    }
-    const t = setTimeout(fn, delay);
-    timers.set(contractId, t);
+  /**
+   * Runs `fn` at wall-clock time `fireAtMs`. A delay longer than
+   * MAX_TIMER_DELAY_MS is split into hops: each hop that ends early schedules
+   * the next one, and stores its handle in `timers` under `contractId`, so
+   * `clearTimers` cancels the whole chain at any point.
+   */
+  private scheduleAt(timers: Map<string, NodeJS.Timeout>, contractId: string, fireAtMs: number, fn: () => void): void {
+    const delay = Math.max(0, fireAtMs - Date.now());
+    const hop = Math.min(delay, MAX_TIMER_DELAY_MS);
+    const timer = setTimeout(() => {
+      if (hop < delay) this.scheduleAt(timers, contractId, fireAtMs, fn);
+      else fn();
+    }, hop);
+    timers.set(contractId, timer);
   }
 
+  /** True when the market has reached a final state ( or ) and no further automation should run. */
   private isTerminal(status: WatchedMarket['status']): boolean {
-    return status === 'settled' || status === 'cancelled' || status === 'failed';
+    return status === 'settled' || status === 'cancelled';
   }
 
-  private async trySettle(m: WatchedMarket): Promise<void> {
-    if (this.settleInFlight.has(m.contractId)) return;
+  /**
+   * Attempt to settle `m` via Lazer (or Reflector if no Lazer token is configured).
+   * Retries up to `settleRetryAttempts` times before falling through to `scheduleCancelFallback`.
+   * No-op if the market is already in a terminal state.
+   */
+  private async trySettle(m: WatchedMarket): Promise<SettleOutcome> {
+    if (this.isTerminal(m.status)) return 'skipped';
+
+    if (this.settleInFlight.has(m.contractId)) {
+      this.logger.warn(`settle already in flight for ${m.contractId}, skipping concurrent call`);
+      return 'skipped';
+    }
     this.settleInFlight.add(m.contractId);
     try {
-      for (let attempt = 1; attempt <= SETTLE_RETRY_ATTEMPTS; attempt++) {
-        try {
-          await this.stellar.settleMarket(m.contractId);
-          this.metrics.increment('polaris_settle_success');
-          return;
-        } catch (err) {
-          this.logger.warn(`settle attempt ${attempt} failed for ${m.contractId}: ${String(err)}`);
-          if (attempt < SETTLE_RETRY_ATTEMPTS) {
-            this.metrics.increment('polaris_settle_retry');
-            await new Promise((r) => setTimeout(r, SETTLE_RETRY_DELAY_MS));
-          }
-        }
-      }
-      this.metrics.increment('polaris_settle_failure');
-      this.metrics.increment('polaris_cancel_fallback_scheduled');
-      await this.tryCancel(m);
+      return await this.trySettleInner(m);
     } finally {
       this.settleInFlight.delete(m.contractId);
     }
   }
 
-  private async tryCancel(m: WatchedMarket): Promise<void> {
-    try {
-      await this.stellar.cancelMarket(m.contractId);
-      this.metrics.increment('polaris_cancel_success');
-    } catch (err) {
-      this.metrics.increment('polaris_cancel_failure');
-      this.logger.error(`cancel failed for ${m.contractId}: ${String(err)}`);
+  private async trySettleInner(m: WatchedMarket): Promise<SettleOutcome> {
+    if (!this.oracle.isAvailable) {
+      // No Lazer payload to settle with at all (no PYTH_LAZER_TOKEN
+      // configured) — try the contract's Reflector-only settlement path
+      // before giving up to the cancel fallback. This is a genuine second
+      // settlement route, not a weaker one dressed up as equivalent: it
+      // still fails closed on a stale/unavailable/disagreeing oracle, the
+      // same discipline the Lazer path holds itself to. See
+      // StellarService.settleViaReflector's doc comment for why this can
+      // itself fail outright on an older market (deployed before this
+      // function existed on the contract) — that's an expected, handled
+      // case here, not a bug.
+      //
+      // This path gets the same retry budget as the Lazer path: a single
+      // missed Reflector update cycle at expiry is transient and should not
+      // turn into a full refund for a market that would have settled fine a
+      // minute later.
+      return this.runSettleWithRetries(m, 'Reflector', async () => {
+        const txHash = await this.stellar.settleViaReflector(m.contractId);
+        this.persist(m, { status: 'settled', settleTxHash: txHash, lastError: undefined });
+        this.logger.log(`settled ${m.contractId} via Reflector (no Lazer token configured) in tx ${txHash}`);
+        this.metrics.inc('polaris_settle_success');
+      });
     }
+
+    const settleTimeoutMs = this.config.get<number>('settleTimeoutMs')!;
+    return this.runSettleWithRetries(m, 'Lazer', async () => {
+      const { payload, priceCents: lazerPriceCents } = await this.oracle.waitForUpdate(m.feedId, settleTimeoutMs);
+      await this.crossCheckAgainstHermes(m, lazerPriceCents);
+      const txHash = await this.stellar.settle(m.contractId, payload);
+      this.persist(m, { status: 'settled', settleTxHash: txHash, lastError: undefined });
+      this.logger.log(`settled ${m.contractId} in tx ${txHash}`);
+      this.metrics.inc('polaris_settle_success');
+    });
+  }
+
+  /**
+   * Shared retry loop for both settlement routes: runs `attemptFn` up to
+   * `settleRetryAttempts` times with `settleRetryDelayMs` between attempts,
+   * reconciling with the chain after every failure. On final failure it
+   * persists `pending` with `lastError` and schedules the cancel fallback.
+   */
+  private async runSettleWithRetries(
+    m: WatchedMarket,
+    label: string,
+    attemptFn: () => Promise<void>,
+  ): Promise<SettleOutcome> {
+    const settleRetryAttempts = this.config.get<number>('settleRetryAttempts')!;
+    const settleRetryDelayMs = this.config.get<number>('settleRetryDelayMs')!;
+    for (let attempt = 1; attempt <= settleRetryAttempts; attempt++) {
+      try {
+        await attemptFn();
+        return 'settled';
+      } catch (err) {
+        const message = (err as Error).message;
+        if (await this.reconcileWithChain(m)) return 'settled';
+        if (attempt < settleRetryAttempts) {
+          this.logger.warn(
+            `${label} settle attempt ${attempt}/${settleRetryAttempts} failed for ${m.contractId}, retrying in ${settleRetryDelayMs / 1000}s: ${message}`,
+          );
+          this.metrics.inc('polaris_settle_retry');
+          await new Promise((resolve) => setTimeout(resolve, settleRetryDelayMs));
+          continue;
+        }
+        this.logger.error(`${label} settle failed for ${m.contractId} after ${settleRetryAttempts} attempts: ${message}`);
+        this.metrics.inc('polaris_settle_failure');
+        this.persist(m, { status: 'pending', lastError: message });
+        this.scheduleCancelFallback(m);
+        return 'failed';
+      }
+    }
+    return 'failed';
+  }
+
+  /**
+   * Call the permissionless on-chain `cancel` for `m`. On success persists `cancelled`;
+   * on failure logs and persists `pending` so an admin can retry via `/markets/:id/cancel`.
+   */
+  private async tryCancel(m: WatchedMarket): Promise<CancelOutcome> {
+    const current = this.repo.getById(m.contractId) ?? m;
+    if (this.isTerminal(current.status)) return 'skipped';
+
+    try {
+      const txHash = await this.stellar.cancel(m.contractId);
+      this.cancelAttempts.delete(m.contractId);
+      this.persist(m, { status: 'cancelled', settleTxHash: txHash, lastError: undefined });
+      this.logger.log(`cancelled ${m.contractId} in tx ${txHash}`);
+      this.metrics.inc('polaris_cancel_success');
+      return 'cancelled';
+    } catch (err) {
+      const message = (err as Error).message;
+      if (await this.reconcileWithChain(m)) {
+        this.cancelAttempts.delete(m.contractId);
+        return 'cancelled';
+      }
+      // Cancel is permissionless and idempotent-safe on-chain (a second
+      // call after it's already Cancelled/Resolved just errors) — that case
+      // is exactly what reconcileWithChain catches above. Anything else,
+      // log and leave status as-is; an admin can retry via /markets/:id/cancel.
+      this.logger.error(`cancel failed for ${m.contractId}: ${message}`);
+      this.metrics.inc('polaris_cancel_failure');
+      if (this.isPermanentCancelError(message)) {
+        this.cancelAttempts.delete(m.contractId);
+        this.logger.error(`cancel for ${m.contractId} failed with a permanent contract error, not retrying: ${message}`);
+        this.metrics.inc('polaris_cancel_gave_up');
+        this.persist(m, { status: 'pending', lastError: `gave up after 1 attempts: ${message}` });
+        return 'failed';
+      }
+      const attempts = (this.cancelAttempts.get(m.contractId) ?? 0) + 1;
+      this.cancelAttempts.set(m.contractId, attempts);
+      if (attempts >= CANCEL_RETRY_MAX_ATTEMPTS) {
+        this.cancelAttempts.delete(m.contractId);
+        this.logger.error(`cancel for ${m.contractId} gave up after ${attempts} attempts: ${message}`);
+        this.metrics.inc('polaris_cancel_gave_up');
+        this.persist(m, { status: 'pending', lastError: `gave up after ${attempts} attempts: ${message}` });
+        return 'failed';
+      }
+      this.persist(m, { status: 'pending', lastError: message });
+      this.scheduleCancelRetry(m, attempts);
+      return 'failed';
+    }
+  }
+
+  private isPermanentCancelError(message: string): boolean {
+    return PERMANENT_CONTRACT_ERROR_RE.test(message);
+  }
+
+  private scheduleCancelRetry(m: WatchedMarket, attempts: number): void {
+    const existing = this.cancelTimers.get(m.contractId);
+    if (existing) clearTimeout(existing);
+    const delay = Math.min(CANCEL_RETRY_DELAY_MS * 2 ** (attempts - 1), CANCEL_RETRY_MAX_DELAY_MS);
+    this.logger.warn(
+      `scheduling cancel retry ${attempts + 1}/${CANCEL_RETRY_MAX_ATTEMPTS} for ${m.contractId} in ${Math.round(delay / 1000)}s`,
+    );
+    const timer = setTimeout(() => void this.tryCancel(m), delay);
+    this.cancelTimers.set(m.contractId, timer);
+  }
+
+  /**
+   * Defense-in-depth on top of the on-chain signature verification, not a
+   * replacement for it: before trusting the Lazer-signed price enough to
+   * submit it, cross-check it against Hermes' independently-fetched
+   * current price for the same feed (see `settleOracleToleranceBps`'s doc
+   * comment in `configuration.ts` for what this does and doesn't catch).
+   *
+   * Throwing here is deliberately just an ordinary settle failure as far
+   * as the caller's existing catch block is concerned — nothing was
+   * submitted yet, so `reconcileWithChain`'s fresh on-chain read correctly
+   * finds the market still `Open` and falls through to
+   * `persist(pending) + scheduleCancelFallback`, the same backstop path
+   * every other settle failure already takes. No special-casing needed.
+   *
+   * Never blocks settlement on its own unavailability: a feed missing from
+   * the catalog, no parsed Lazer price, or a failed/timed-out Hermes fetch
+   * all just skip the check and let settlement proceed on the signature
+   * alone — this must never become a new way for a healthy settlement to
+   * silently stall.
+   */
+  private async crossCheckAgainstHermes(m: WatchedMarket, lazerPriceCents: bigint | undefined): Promise<void> {
+    if (lazerPriceCents === undefined) {
+      this.recordCheck(m.contractId, { outcome: 'skipped', reason: 'no parsed Lazer price' });
+      return;
+    }
+    const catalog = this.config.get<FeedCatalogEntry[]>('feedCatalog') ?? [];
+    const entry = catalog.find((e) => e.feedId === m.feedId);
+    if (!entry) {
+      this.recordCheck(m.contractId, { outcome: 'skipped', reason: 'feed not in catalog' });
+      return;
+    }
+
+    let hermesPriceCents: bigint;
+    try {
+      hermesPriceCents = await fetchHermesPriceCents(this.config.get<string>('pythHermesUrl')!, entry.hermesFeedId);
+    } catch (err) {
+      const message = (err as Error).message;
+      this.logger.warn(`oracle cross-check skipped for ${m.contractId} (Hermes lookup failed): ${message}`);
+      this.recordCheck(m.contractId, { outcome: 'skipped', reason: `Hermes lookup failed: ${message}` });
+      return;
+    }
+
+    const diff = lazerPriceCents > hermesPriceCents ? lazerPriceCents - hermesPriceCents : hermesPriceCents - lazerPriceCents;
+    // A real Hermes price of exactly 0 cents is invalid data, not a valid
+    // comparison point — treat it as maximal divergence rather than divide
+    // by zero.
+    const bps = hermesPriceCents === 0n ? 10_000n : (diff * 10_000n) / hermesPriceCents;
+    const toleranceBps = BigInt(this.config.get<number>('settleOracleToleranceBps')!);
+    const divergenceBps = Number(bps);
+
+    if (bps > toleranceBps) {
+      this.recordCheck(m.contractId, {
+        outcome: 'failed',
+        lazerPriceCents,
+        hermesPriceCents,
+        divergenceBps,
+        reason: `diverge ${bps}bps > tolerance ${toleranceBps}bps`,
+      });
+      throw new Error(
+        `oracle cross-check failed: Lazer ${lazerPriceCents}c vs Hermes ${hermesPriceCents}c diverge ${bps}bps > tolerance ${toleranceBps}bps`,
+      );
+    }
+    this.recordCheck(m.contractId, { outcome: 'ok', lazerPriceCents, hermesPriceCents, divergenceBps });
+    this.logger.log(
+      `oracle cross-check ok for ${m.contractId}: Lazer ${lazerPriceCents}c vs Hermes ${hermesPriceCents}c (${bps}bps)`,
+    );
+  }
+
+  /** Best-effort admin-dashboard logging for the cross-check above — see AdminActivityRepository's doc comment: a read-side cache, never allowed to affect the actual settle path. */
+  private recordCheck(
+    marketContractId: string,
+    check: {
+      outcome: 'ok' | 'skipped' | 'failed';
+      lazerPriceCents?: bigint;
+      hermesPriceCents?: bigint;
+      divergenceBps?: number;
+      reason?: string;
+    },
+  ): void {
+    try {
+      this.activity.recordSettlementCheck({
+        marketContractId,
+        lazerPriceCents: check.lazerPriceCents,
+        hermesPriceCents: check.hermesPriceCents,
+        divergenceBps: check.divergenceBps,
+        outcome: check.outcome,
+        reason: check.reason,
+      });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity settlement_check for ${marketContractId}: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * A `settle`/`cancel` call can fail locally (crash, network blip) *after*
+   * the on-chain transaction already succeeded — the call that later
+   * re-attempts it then fails too, but with a misleading "AlreadyFinalized"
+   * error, and without this check that failure would get persisted as
+   * `status: 'pending'` forever. This is purely a tracking-DB correctness
+   * fix, not a funds-safety one: the contract itself was never at risk
+   * either way, only what this service *reports* about it. Before
+   * recording a failure as real, check whether the market is actually
+   * already finalized on-chain and, if so, sync local status to match
+   * instead. Returns true if it reconciled (caller should stop, not persist
+   * a failure).
+   *
+   * The read itself gets a few retries: confirmed live against testnet that
+   * a single transient RPC hiccup on this read alone was enough to make a
+   * *correctly finalized* market get stuck reporting `pending` with a stale
+   * error forever — `tryCancel`/`trySettle` never auto-retry, so this read
+   * silently failing was the only thing standing between "already handled"
+   * and "permanently looks broken." A few retries costs at most ~1.5s on the
+   * rare path where the first read fails; it doesn't touch the fast path.
+   */
+  private async reconcileWithChain(m: WatchedMarket): Promise<boolean> {
+    let state;
+    let lastReadError: unknown;
+    const reconcileReadAttempts = this.config.get<number>('reconcileReadAttempts')!;
+    for (let attempt = 1; attempt <= reconcileReadAttempts; attempt++) {
+      try {
+        state = await this.stellar.getMarketState(m.contractId);
+        break;
+      } catch (err) {
+        lastReadError = err;
+        if (attempt < reconcileReadAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, RECONCILE_READ_RETRY_DELAY_MS));
+        }
+      }
+    }
+    if (!state) {
+      this.logger.warn(
+        `reconcileWithChain: couldn't read ${m.contractId}'s on-chain state after ${reconcileReadAttempts} attempts (${(lastReadError as Error)?.message}) — can't tell if it's already finalized`,
+      );
+      return false; // can't tell — fall through to the normal failure path
+    }
+    if (state.status === 'ResolvedYes' || state.status === 'ResolvedNo') {
+      this.persist(m, { status: 'settled', lastError: undefined });
+      this.logger.warn(`${m.contractId} was already settled on-chain — reconciled local status`);
+      return true;
+    }
+    if (state.status === 'Cancelled') {
+      this.persist(m, { status: 'cancelled', lastError: undefined });
+      this.logger.warn(`${m.contractId} was already cancelled on-chain — reconciled local status`);
+      return true;
+    }
+    return false;
+  }
+
+  /** Apply `patch` to `m` in both the repo and the in-memory reference, and emit `finalized` on the first transition into a terminal state. */
+  private persist(m: WatchedMarket, patch: Partial<WatchedMarket>): void {
+    const wasTerminal = this.isTerminal(m.status);
+    const updated: WatchedMarket = { ...m, ...patch, updatedAt: Date.now() };
+    this.repo.upsert(updated);
+    Object.assign(m, updated);
+    // Only on the actual transition into a terminal state — not on every
+    // persist() touching an already-terminal market — so MarketFactoryService
+    // (listening for this to roll a successor) doesn't attempt one twice.
+    if (!wasTerminal && this.isTerminal(updated.status)) {
+      this.events.emit('finalized', updated);
+    }
+  }
+
+  /** Cancel and remove any pending settle/cancel `setTimeout` handles for `contractId`. */
+  private clearTimers(contractId: string): void {
+    const s = this.settleTimers.get(contractId);
+    if (s) clearTimeout(s);
+    const c = this.cancelTimers.get(contractId);
+    if (c) clearTimeout(c);
   }
 }
