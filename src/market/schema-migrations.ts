@@ -8,7 +8,32 @@ import type Database from 'better-sqlite3';
  */
 export const MIGRATIONS: readonly string[] = [
   '', // 1: baseline (current schema)
-  // 2: per-wallet session version, used to revoke all existing sessions
+  // 2: admin audit trail + settlement attempt log
+  `
+  CREATE TABLE IF NOT EXISTS admin_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    target_contract_id TEXT,
+    params_json TEXT,
+    result TEXT,
+    ip TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_admin_actions_created_at ON admin_actions(created_at);
+
+  CREATE TABLE IF NOT EXISTS settlement_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    market_contract_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    error TEXT,
+    tx_hash TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_settlement_attempts_created_at ON settlement_attempts(created_at);
+  `,
+  // 3: per-wallet session version, used to revoke all existing sessions
   `ALTER TABLE email_wallets ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0;`,
 ];
 

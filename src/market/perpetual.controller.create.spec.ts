@@ -4,6 +4,10 @@ import type { StellarService } from './stellar.service';
 import type { OracleService } from './oracle.service';
 import type { ConfigService } from '@nestjs/config';
 import type { AdminActivityRepository } from './admin-activity.repository';
+import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
+import { CreateMarketDto } from './dto/create-market.dto';
+import { CreatePerpetualDto } from './dto/create-perpetual.dto';
 
 /**
  * Regression for `buildPriceOracleParams`'s all-or-nothing rule: the
@@ -86,5 +90,27 @@ describe('PerpetualController.create — buildPriceOracleParams all-or-nothing r
       redstoneMaxStalenessSecs: 300n,
       redstoneToleranceBps: 200,
     });
+  });
+});
+
+describe('Fee upper bound validation', () => {
+  it('rejects baseFeeBps: 1001 on CreateMarketDto', async () => {
+    const dto = plainToInstance(CreateMarketDto, {
+      baseFeeBps: 1001,
+      minFeeBps: 10,
+      initialLiquidityStroops: '1000000',
+    });
+    const errors = await validate(dto);
+    expect(errors.some((e) => e.property === 'baseFeeBps')).toBe(true);
+  });
+
+  it('rejects baseFeeBps: 1001 on CreatePerpetualDto', async () => {
+    const dto = plainToInstance(CreatePerpetualDto, {
+      baseFeeBps: 1001,
+      minFeeBps: 10,
+      initialLiquidityStroops: '1000000',
+    });
+    const errors = await validate(dto);
+    expect(errors.some((e) => e.property === 'baseFeeBps')).toBe(true);
   });
 });

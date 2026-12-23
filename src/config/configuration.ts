@@ -212,6 +212,23 @@ function requireSameSite(name: string, raw: string | undefined, defaultValue: Sa
   return normalized as SameSiteValue;
 }
 
+const NON_NEGATIVE_INTEGER_STRING = /^\d+$/;
+
+/**
+ * Validates an env var that must be a non-negative integer string (e.g.
+ * stroop amounts, which can exceed `Number.MAX_SAFE_INTEGER` and so are kept
+ * as strings). Throws naming the bad variable rather than letting a typo
+ * flow into on-chain comparisons.
+ */
+function requireNonNegativeIntegerString(name: string, defaultValue: string): string {
+  const raw = process.env[name];
+  const value = raw === undefined || raw === '' ? defaultValue : raw;
+  if (!NON_NEGATIVE_INTEGER_STRING.test(value)) {
+    throw new Error(`[config] ${name} must be a non-negative integer string, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
 /**
  * `emailWalletEncKeyHex` is passed straight into
  * `Buffer.from(keyHex, 'hex')` in `email-crypto.ts`, which silently
@@ -377,6 +394,11 @@ export default (): AppConfig => {
   faucetMaxPerHour: requireNumber('FAUCET_MAX_PER_HOUR', 3, { min: 0 }),
   walletDeployMaxPerHour: requireNumber('WALLET_DEPLOY_MAX_PER_HOUR', 5, { min: 0 }),
   settleFreshnessWindowSecs: requireNumber('SETTLE_FRESHNESS_WINDOW_SECS', 300, { min: 0 }),
+  settleTimeoutMs: requireNumber('SETTLE_TIMEOUT_MS', 30000, { min: 1 }),
+  settleRetryAttempts: requireNumber('SETTLE_RETRY_ATTEMPTS', 3, { min: 1, integer: true }),
+  settleRetryDelayMs: requireNumber('SETTLE_RETRY_DELAY_MS', 75000, { min: 0 }),
+  reconcileReadAttempts: requireNumber('RECONCILE_READ_ATTEMPTS', 3, { min: 1, integer: true }),
+  ledgerLagBufferMs: requireNumber('LEDGER_LAG_BUFFER_MS', 8000, { min: 0 }),
   // 32 bytes hex = AES-256-GCM key, encrypting custodial private keys at rest.
   emailWalletEncKeyHex: process.env.EMAIL_WALLET_ENC_KEY
     ? requireHex32Bytes('EMAIL_WALLET_ENC_KEY', process.env.EMAIL_WALLET_ENC_KEY)
@@ -425,5 +447,6 @@ export default (): AppConfig => {
   mockRedstoneContract: process.env.MOCK_REDSTONE_CONTRACT,
   redstoneMaxStalenessSecs: process.env.REDSTONE_MAX_STALENESS_SECS ?? '600',
   redstoneToleranceBps: requireNumber('REDSTONE_TOLERANCE_BPS', 150, { min: 0 }),
+  oracleMinBalanceStroops: requireNonNegativeIntegerString('ORACLE_MIN_BALANCE_STROOPS', '0'),
   };
 };
