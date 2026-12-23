@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { contract as StellarContract, type xdr } from '@stellar/stellar-sdk';
+import { isValidStellarAddress } from '../common/stellar-address';
 import { SPONSORABLE_FUNCTIONS, type SponsorableFunction } from './sponsorable-functions';
 
 const SIGNED_INT_RE = /^-?\d+$/;
@@ -139,12 +140,23 @@ export function coerceWireArgs(
     }
   }
 
+  const authParam = AUTH_ADDRESS_PARAM[functionName];
+
   for (const input of func.inputs()) {
     const name = input.name().toString();
     if (!(name in wireArgs)) {
-      continue;
+      // The authorizing address is injected by `buildSponsoredCallArgs`, so
+      // it's the only input allowed to be absent here; every other spec
+      // input is required.
+      if (name === authParam) {
+        continue;
+      }
+      throw new BadRequestException(`missing required arg: ${name}`);
     }
     const raw = wireArgs[name];
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new BadRequestException(`${name} must be a string or number`);
+    }
     const typeName = input.type().switch().name as string;
 
     switch (typeName) {
@@ -166,6 +178,12 @@ export function coerceWireArgs(
           throw new BadRequestException(`${name} must be a valid hex string`);
         }
         out[name] = Buffer.from(raw, 'hex');
+        break;
+      case 'scSpecTypeAddress':
+        if (typeof raw !== 'string' || !isValidStellarAddress(raw)) {
+          throw new BadRequestException(`${name} must be a valid Stellar address`);
+        }
+        out[name] = raw;
         break;
       case 'scSpecTypeUdt': {
         const udtName = input.type().udt().name().toString();

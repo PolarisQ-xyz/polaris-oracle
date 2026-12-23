@@ -3,8 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import type { Response } from 'express';
 import { EmailAuthController } from './email-auth.controller';
 import { EmailAuthService } from './email-auth.service';
-import { StellarService } from './stellar.service';
-import { AdminActivityRepository } from './admin-activity.repository';
+import { TradeRecorderService } from './trade-recorder.service';
 
 function makeRes(): { cookie: jest.Mock; clearCookie: jest.Mock } {
   return { cookie: jest.fn(), clearCookie: jest.fn() };
@@ -19,6 +18,7 @@ function makeController(nodeEnv: string, sessionTtlSecs = 3600): EmailAuthContro
     requestCode: jest.fn().mockResolvedValue(undefined),
     verifySession: jest.fn(),
     exportPrivateKey: jest.fn(),
+    signAndSubmitTrade: jest.fn(),
   } as unknown as EmailAuthService;
 
   const config = {
@@ -28,10 +28,9 @@ function makeController(nodeEnv: string, sessionTtlSecs = 3600): EmailAuthContro
     }),
   } as unknown as ConfigService;
 
-  const stellar = {} as unknown as StellarService;
-  const activity = { record: jest.fn() } as unknown as AdminActivityRepository;
+  const tradeRecorder = { recordTrade: jest.fn() } as unknown as TradeRecorderService;
 
-  const ctrl = new EmailAuthController(emailAuth, config, stellar, activity);
+  const ctrl = new EmailAuthController(emailAuth, config, tradeRecorder);
   process.env.NODE_ENV = originalEnv;
   return ctrl;
 }
@@ -181,5 +180,34 @@ describe('EmailAuthController exportKey', () => {
       walletAddress: 'G...',
       format: 'raw-p256-scalar-hex',
     });
+  });
+});
+
+// ── #274: trade() response shape ─────────────────────────────────────────────
+
+describe('EmailAuthController trade', () => {
+  it('returns txHash and records the trade', async () => {
+    const ctrl = makeController('development');
+    const emailAuth = (ctrl as unknown as { emailAuth: EmailAuthService }).emailAuth;
+    const tradeRecorder = (ctrl as unknown as { tradeRecorder: TradeRecorderService }).tradeRecorder;
+
+    (emailAuth.verifySession as jest.Mock).mockResolvedValue({ address: 'GABC' });
+    (emailAuth.signAndSubmitTrade as jest.Mock).mockResolvedValue({
+      txHash: 'tx-123',
+      walletAddress: 'GABC',
+    });
+
+    const res = await ctrl.trade(
+      { amount: '10', asset: 'XLM' } as never,
+      'session-token',
+    );
+
+    expect(res).toEqual({ txHash: 'tx-123' });
+    expect(tradeRecorder.recordTrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        txHash: 'tx-123',
+        walletAddress: 'GABC',
+      }),
+    );
   });
 });

@@ -85,7 +85,7 @@ export class EmailAuthController {
     if (!session) {
       throw new UnauthorizedException('session not found or expired — sign in again before trading');
     }
-    let result: { txHash: string; walletAddress: string; status: 'success' | 'pending' };
+    let result: { txHash: string; walletAddress: string };
     try {
       result = await this.emailAuth.signAndSubmitTrade(session.email, dto.contractId, dto.function, dto.args, dto.contractKind);
     } catch (err) {

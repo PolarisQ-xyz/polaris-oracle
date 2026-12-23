@@ -85,7 +85,41 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
     `);
   }
 
-  /** Note: `attempts` is deliberately left out of the ON CONFLICT update — a resend must not reset the guess counter, or an attacker could refresh their attempt budget just by requesting a new code. */
+  onModuleInit(): void {
+    this.sweepTimer = setInterval(() => this.purgeExpiredCodes(), EXPIRED_CODE_SWEEP_MS);
+    this.sweepTimer.unref();
+  }
+
+  onModuleDestroy(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  /**
+   * Deletes expired, never-verified login codes. Rows that are still serving
+   * as a lockout (attempts > 0) are kept even after expiry so the guess
+   * counter cannot be reset by waiting out the code's TTL.
+   */
+  purgeExpiredCodes(now = Date.now()): number {
+    const result = this.db
+      .prepare('DELETE FROM email_login_codes WHERE expires_at < ? AND attempts = 0')
+      .run(now);
+    return result.changes;
+  }
+
+  /** Alias kept for callers/tests that refer to the sweep by its older name. */
+  deleteExpiredCodes(now = Date.now()): number {
+    return this.purgeExpiredCodes(now);
+  }
+
+  /**
+   * Note: `attempts` is preserved on a resend while the previous row is still
+   * live, so an attacker cannot refresh their guess budget just by requesting a
+   * new code (#118). Once the previous row has expired, the counter resets to 0
+   * so a lockout is time-bounded rather than permanent (#290).
+   */
   saveCode(email: string, codeHash: string, expiresAt: number, purpose = 'login'): void {
     this.db
       .prepare(
@@ -94,6 +128,10 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
          ON CONFLICT(email, purpose) DO UPDATE SET
            code_hash = excluded.code_hash,
            expires_at = excluded.expires_at,
+           attempts = CASE
+             WHEN email_login_codes.expires_at < excluded.created_at THEN 0
+             ELSE email_login_codes.attempts
+           END,
            created_at = excluded.created_at`,
       )
       .run({ email, purpose, codeHash, expiresAt, createdAt: Date.now() });
