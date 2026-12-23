@@ -189,7 +189,7 @@ export class AuthRelayService {
     validUntilLedgerSeq: number,
     assertion: WebAuthnAssertion,
     contractKind?: ContractKind,
-  ): Promise<{ txHash: string; walletAddress: string }> {
+  ): Promise<{ txHash: string; walletAddress: string; status?: 'pending' }> {
     const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
 
     // Read the authorizing address back out of the entry itself rather than
@@ -232,8 +232,17 @@ export class AuthRelayService {
     const sendRes = await this.sendWithRetry(tx);
 
     const finalRes = await this.pollTransaction(sendRes.hash);
+    if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new BadRequestException(`transaction ${sendRes.hash} failed on-chain: ${finalRes.status}`);
+    }
     if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-      throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
+      // Accepted by the network but not confirmed within the poll budget. It
+      // may still land on-chain, so report pending (HTTP 202) rather than a
+      // failure, which would invite a double submit.
+      this.logger.warn(
+        `transaction ${sendRes.hash} not confirmed within poll budget (status: ${finalRes.status}); returning pending`,
+      );
+      return { txHash: sendRes.hash, walletAddress, status: 'pending' };
     }
 
     return { txHash: sendRes.hash, walletAddress };
@@ -286,13 +295,23 @@ export class AuthRelayService {
   /**
    * Polls the RPC node until the transaction is no longer `NOT_FOUND`
    * (i.e. included in a ledger or failed), retrying up to `attempts` times
-   * with `delayMs` between each check. Throws if the transaction is never
-   * confirmed within the attempt budget.
+   * with `delayMs` between each check. Transient `getTransaction` rejections
+   * are logged and retried rather than propagated, since the transaction has
+   * already been accepted by the network. If the attempt budget is exhausted,
+   * returns a `NOT_FOUND` response so the caller can report the outcome as
+   * pending instead of failed.
    */
   private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {
     for (let i = 0; i < attempts; i++) {
-      const res = await this.server.getTransaction(txHash);
-      if (res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      let res: rpc.Api.GetTransactionResponse | undefined;
+      try {
+        res = await this.server.getTransaction(txHash);
+      } catch (err) {
+        this.logger.warn(
+          `getTransaction(${txHash}) failed on attempt ${i + 1}/${attempts}, retrying: ${(err as Error).message}`,
+        );
+      }
+      if (res && res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
         return res;
       }
       if (i < attempts - 1) {

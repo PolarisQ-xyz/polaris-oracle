@@ -295,6 +295,14 @@ export class StellarService implements OnModuleInit {
   /** Serializes sequence-number-sensitive submits per signing account — see account-lock.ts's doc comment. */
   private readonly accountLock: AsyncLock;
   private readonly deployerAccountLock: AsyncLock;
+  /**
+   * Cache of `contract.Client` instances built via `Client.from` (which
+   * fetches the contract's spec over RPC). Keyed by `contractId`; the value
+   * is the in-flight or resolved promise so concurrent callers share one
+   * fetch. A rejected promise is evicted so a transient failure can be
+   * retried on the next call.
+   */
+  private readonly contractClients = new Map<string, Promise<StellarContract.Client>>();
 
   constructor(private readonly config: ConfigService) {
     const secret = this.config.get<string>('oracleSecretKey');
@@ -427,6 +435,33 @@ export class StellarService implements OnModuleInit {
 
   private vaultClient(contractId: string) {
     return this.buildClient<VaultContractMethods>(vaultSpec, contractId);
+  }
+
+  /**
+   * Returns a `contract.Client` for `contractId`, building it via
+   * `StellarContract.Client.from` at most once per process. Used for
+   * contracts with no locally-vendored spec (SAC, Reflector), where
+   * `Client.from` fetches the spec over RPC — caching avoids paying that
+   * round trip on every request.
+   */
+  private getContractClient(contractId: string): Promise<StellarContract.Client> {
+    const cached = this.contractClients.get(contractId);
+    if (cached) return cached;
+    const pending = StellarContract.Client.from({
+      contractId,
+      networkPassphrase: this.networkPassphrase,
+      rpcUrl: this.rpcUrl,
+      allowHttp: this.rpcUrl.startsWith('http://'),
+      publicKey: this.keypair.publicKey(),
+    }).catch((err) => {
+      // Evict so a transient failure doesn't poison the cache forever.
+      if (this.contractClients.get(contractId) === pending) {
+        this.contractClients.delete(contractId);
+      }
+      throw err;
+    });
+    this.contractClients.set(contractId, pending);
+    return pending;
   }
 
   /**
@@ -730,13 +765,7 @@ export class StellarService implements OnModuleInit {
    * needed, `oraclePublicKey` is only the simulation's source account.
    */
   async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
-    const client = await StellarContract.Client.from({
-      contractId: tokenContractId,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.keypair.publicKey(),
-    });
+    const client = await this.getContractClient(tokenContractId);
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>
       (client as unknown as SacBalanceClient).balance({
         id: holderAddress,
@@ -794,12 +823,14 @@ export class StellarService implements OnModuleInit {
   // gotchas: `libdbus-1-3`) for correctness confidence on the piece most
   // likely to silently misbehave if hand-rolled blind.
   //
-  // `--source` is passed the raw secret directly (the CLI accepts a secret
-  // key or seed phrase as an alternative to a named identity). Uses
-  // `deployerSecretKey`/`deployerPublicKey`, not the main oracle key —
-  // `initialize`'s `admin` parameter is set to the *deployer's* public
-  // address below, and `admin.require_auth()` needs whichever key signs
-  // this transaction to match it. See the field doc comment on
+  // `--source` is passed the *named* CLI identity `deployerCliIdentity`
+  // (`polaris-oracle-deployer`), never the raw secret — the secret is
+  // registered with the CLI once per process by `ensureDeployerCliIdentity`
+  // (see its doc comment), which writes it to the child's stdin rather than
+  // argv. Uses `deployerSecretKey`/`deployerPublicKey`, not the main oracle
+  // key — `initialize`'s `admin` parameter is set to the *deployer's*
+  // public address below, and `admin.require_auth()` needs whichever key
+  // signs this transaction to match it. See the field doc comment on
   // `deployerKeypair` for why this split is safe and worth having.
   async deployMarket(params: CreateMarketParams): Promise<{ contractId: string; initTxHash: string }> {
     return this.deployAndInitialize(
@@ -921,13 +952,7 @@ export class StellarService implements OnModuleInit {
   async getReflectorPriceCents(reflectorContract: string, asset: string): Promise<bigint> {
     // Read-only simulation via contract.Client (like tokenBalance): no CLI
     // process and no secret — oraclePublicKey is only the simulation source.
-    const client = (await StellarContract.Client.from({
-      contractId: reflectorContract,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.oraclePublicKey,
-    })) as unknown as {
+    const client = (await this.getContractClient(reflectorContract)) as unknown as {
       lastprice(args: { asset: { tag: 'Other'; values: [string] } }): Promise<StellarContract.AssembledTransaction<{ price: bigint; timestamp: bigint } | undefined | null>>;
       decimals(): Promise<StellarContract.AssembledTransaction<number>>;
     };
@@ -986,6 +1011,7 @@ export class StellarService implements OnModuleInit {
     initArgs: string[],
     readState: (contractId: string) => Promise<{ status: string }>,
   ): Promise<{ contractId: string; initTxHash: string }> {
+    await this.ensureDeployerCliIdentity();
     const network = this.config.get<string>('stellarNetwork')!;
     const deploy = await this.execStellarCli([
       'contract',
@@ -1047,6 +1073,58 @@ export class StellarService implements OnModuleInit {
         `initialize on ${contractId} reported AlreadyInitialized but the contract is Open on-chain — treating as already succeeded, not a failure (no initTxHash available for this reconciled path)`,
       );
       return { contractId, initTxHash: '' };
+    }
+  }
+
+  /**
+   * Registers `deployerSecretKey` with the local `stellar` CLI under the
+   * named identity `deployerCliIdentity`, so `--source polaris-oracle-deployer`
+   * resolves in a fresh container (the runtime image starts with an empty
+   * CLI config as the `node` user). Memoised in `deployerCliIdentityReady`
+   * so it runs at most once per process; a failed registration clears the
+   * memo so a later deploy can retry.
+   *
+   * The secret is written to the child's stdin (`stellar keys add <name>
+   * --secret-key` prompts for it) and never appears in argv. The thrown
+   * error is sanitized so the secret cannot leak through it.
+   */
+  private ensureDeployerCliIdentity(): Promise<void> {
+    if (!this.deployerCliIdentityReady) {
+      this.deployerCliIdentityReady = this.registerDeployerCliIdentity().catch((err) => {
+        this.deployerCliIdentityReady = null;
+        throw err;
+      });
+    }
+    return this.deployerCliIdentityReady;
+  }
+
+  private async registerDeployerCliIdentity(): Promise<void> {
+    const args = ['keys', 'add', this.deployerCliIdentity, '--secret-key'];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile(
+          'stellar',
+          args,
+          { timeout: CLI_TIMEOUT_MS, killSignal: 'SIGKILL' },
+          (err, _stdout, stderr) => {
+            if (err) {
+              const message = (stderr && stderr.trim()) || err.message;
+              reject(new Error(message));
+              return;
+            }
+            resolve();
+          },
+        );
+        child.stdin?.end(`${this.deployerSecretKey}\n`);
+      });
+    } catch (err) {
+      const message = sanitizeCliError(
+        (err as { stderr?: string; message: string }).stderr ?? (err as Error).message,
+        [this.deployerSecretKey],
+      );
+      throw new Error(
+        `[StellarService] failed to register deployer CLI identity "${this.deployerCliIdentity}": ${summaryLine(message)}`,
+      );
     }
   }
 
