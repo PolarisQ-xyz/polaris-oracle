@@ -197,3 +197,82 @@ describe('EmailAuthService.requestCode — resend cooldown', () => {
     expect(row.code_hash).not.toContain(code);
   });
 });
+
+describe('EmailAuthService — time-bounded lockout', () => {
+  const email = 'locked@example.com';
+
+  // In-memory stand-in for EmailAuthRepository with the same upsert semantics
+  // as saveCode: attempts survive a resend while the previous row is still
+  // live, and reset to 0 once the previous row has expired.
+  function setup() {
+    const rows = new Map<string, any>();
+    const repo = {
+      getCode: jest.fn((e: string) => rows.get(e)),
+      saveCode: jest.fn((e: string, codeHash: string, expiresAt: number) => {
+        const now = Date.now();
+        const prev = rows.get(e);
+        const attempts = prev && prev.expires_at >= now ? prev.attempts : 0;
+        rows.set(e, { email: e, code_hash: codeHash, expires_at: expiresAt, attempts, created_at: now });
+      }),
+      deleteCode: jest.fn((e: string) => rows.delete(e)),
+      incrementAttempts: jest.fn((e: string) => {
+        const row = rows.get(e);
+        if (row) row.attempts += 1;
+      }),
+      getWallet: jest.fn().mockReturnValue(undefined),
+      saveWallet: jest.fn(),
+    };
+    const stellar = { deployWallet: jest.fn().mockResolvedValue('CWALLET') };
+    const faucet = { tryConsume: jest.fn().mockReturnValue(false), fund: jest.fn() };
+    const sender = { send: jest.fn() };
+    const svc = new EmailAuthService(config(), repo as any, stellar as any, {} as any, faucet as any, sender as any);
+    const sentCode = (call: number) => /sign-in code is (\d{6})/.exec(sender.send.mock.calls[call][2])![1];
+    return { svc, rows, sender, sentCode };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-01-01T00:00:00Z'));
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('locks after five wrong guesses, then accepts a new code once the TTL has passed', async () => {
+    const { svc, rows, sentCode } = setup();
+    await svc.requestCode(email);
+    const firstCode = sentCode(0);
+    const wrong = firstCode === '000000' ? '111111' : '000000';
+
+    for (let i = 0; i < 5; i++) {
+      await expect(svc.verifyCode(email, wrong)).rejects.toThrow('Incorrect code.');
+    }
+    expect(rows.get(email).attempts).toBe(5);
+    await expect(svc.verifyCode(email, firstCode)).rejects.toThrow('Too many incorrect attempts');
+
+    // Wait past the code TTL (600s) so the lockout lapses.
+    jest.advanceTimersByTime(601_000);
+
+    await svc.requestCode(email);
+    expect(rows.get(email).attempts).toBe(0);
+    const newCode = sentCode(1);
+    await expect(svc.verifyCode(email, newCode)).resolves.toMatchObject({ address: 'CWALLET' });
+  });
+
+  it('does not reset the attempts counter on a resend during an active lockout', async () => {
+    const { svc, rows, sentCode } = setup();
+    await svc.requestCode(email);
+    const firstCode = sentCode(0);
+    const wrong = firstCode === '000000' ? '111111' : '000000';
+
+    for (let i = 0; i < 5; i++) {
+      await expect(svc.verifyCode(email, wrong)).rejects.toThrow('Incorrect code.');
+    }
+    expect(rows.get(email).attempts).toBe(5);
+
+    // Cooldown has elapsed but the code TTL has not: the resend must keep the counter.
+    jest.advanceTimersByTime(60_000);
+    await svc.requestCode(email);
+    expect(rows.get(email).attempts).toBe(5);
+    await expect(svc.verifyCode(email, sentCode(1))).rejects.toThrow('Too many incorrect attempts');
+  });
+});

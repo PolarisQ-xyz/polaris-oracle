@@ -102,7 +102,6 @@ export class MarketController {
     return value;
   }
 
-
   @Get()
   list(
     @Query('feedId') feedId?: string,
@@ -229,7 +228,7 @@ export class MarketController {
       feedId,
     });
 
-    this.activity.recordAdminAction({
+    await this.recordAdminActionBestEffort({
       action: 'create',
       targetContractId: contractId,
       paramsJson: JSON.stringify(dto),
@@ -241,4 +240,115 @@ export class MarketController {
 
   @Post('factory/run')
   @UseGuards(AdminGuard)
-  @H
+  @HttpCode(200)
+  async runFactory() {
+    const result = await this.factory.run();
+    await this.recordAdminActionBestEffort({ action: 'factory/run', result: 'ok' });
+    return result;
+  }
+
+  @Post('factory/pause')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async pauseFactory() {
+    this.factory.pause();
+    await this.recordAdminActionBestEffort({ action: 'factory/pause', result: 'ok' });
+    return { paused: true };
+  }
+
+  @Post('factory/resume')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async resumeFactory() {
+    this.factory.resume();
+    await this.recordAdminActionBestEffort({ action: 'factory/resume', result: 'ok' });
+    return { paused: false };
+  }
+
+  @Post('watch')
+  @UseGuards(AdminGuard)
+  async watch(@Body() dto: WatchMarketDto) {
+    const state = await this.stellar.getMarketState(dto.contractId);
+    const watched = this.markets.watch({
+      contractId: dto.contractId,
+      strikePriceCents: state.strikePrice,
+      expiry: Number(state.expiry),
+      gracePeriodSecs: Number(state.gracePeriod),
+      feedId: state.feedId,
+    });
+    await this.recordAdminActionBestEffort({ action: 'watch', targetContractId: dto.contractId, result: 'ok' });
+    return watched;
+  }
+
+  @Post(':id/settle')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async settle(@Param('id') id: string) {
+    this.validateId(id);
+    await this.markets.triggerSettle(id);
+    await this.recordAdminActionBestEffort({ action: 'settle', targetContractId: id, result: 'ok' });
+    return this.markets.get(id);
+  }
+
+  @Post(':id/cancel')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async cancel(@Param('id') id: string) {
+    this.validateId(id);
+    await this.markets.triggerCancel(id);
+    await this.recordAdminActionBestEffort({ action: 'cancel', targetContractId: id, result: 'ok' });
+    return this.markets.get(id);
+  }
+
+  // ── #180: bulk pending retry ───────────────────────────────────────────────
+
+  /**
+   * Retry settle/cancel for every pending market in one admin call (#180).
+   * Markets past grace are tried for cancel; others are tried for settle.
+   * Processed sequentially so sequence-number collisions on the shared
+   * source account are avoided.
+   *
+   * Response shape:
+   * `{ processed: number, results: Array<{ contractId: string, outcome: 'cancel' | 'settle' | 'error', error?: string }> }`
+   */
+  @Post('pending/retry')
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  async retryPending() {
+    const pending = this.markets.listPaginated({ status: ['pending'], limit: 500 });
+    const results: { contractId: string; outcome: string; error?: string }[] = [];
+    const now = Date.now();
+    for (const m of pending) {
+      try {
+        const pastGrace = (m.expiry + m.gracePeriodSecs) * 1000 < now;
+        if (pastGrace) {
+          await this.markets.triggerCancel(m.contractId);
+          results.push({ contractId: m.contractId, outcome: 'cancel' });
+        } else {
+          await this.markets.triggerSettle(m.contractId);
+          results.push({ contractId: m.contractId, outcome: 'settle' });
+        }
+      } catch (err) {
+        results.push({ contractId: m.contractId, outcome: 'error', error: (err as Error).message });
+      }
+    }
+    return { processed: results.length, results };
+  }
+
+  /**
+   * Best-effort admin audit logging: a failure to record the audit entry
+   * must never turn an action that already completed on-chain into a 500.
+   */
+  private async recordAdminActionBestEffort(entry: {
+    action: string;
+    targetContractId?: string;
+    paramsJson?: string;
+    result: string;
+  }): Promise<void> {
+    try {
+      await this.activity.recordAdminAction(entry);
+    } catch {
+      // Swallow audit failures — the action itself already succeeded.
+    }
+  }
+}

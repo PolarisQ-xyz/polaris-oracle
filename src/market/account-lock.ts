@@ -36,3 +36,19 @@ export function getAccountLock(secretKey: string): AsyncLock {
   }
   return lock;
 }
+
+/**
+ * Shared lock for the oracle source account. `StellarService` and
+ * `AuthRelayService` both sign with `ORACLE_SECRET_KEY`, so they must
+ * serialize their fetch-sequence -> build -> sign -> submit sequences
+ * against the same `AsyncLock` instance. Exposed as a singleton so
+ * `AuthRelayService` can obtain the lock without ever receiving the secret.
+ */
+let oracleAccountLock: AsyncLock | undefined;
+
+export function getOracleAccountLock(): AsyncLock {
+  if (!oracleAccountLock) {
+    oracleAccountLock = new AsyncLock();
+  }
+  return oracleAccountLock;
+}
