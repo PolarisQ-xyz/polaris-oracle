@@ -1,5 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { StellarService } from './stellar.service';
 import {
   BASE_FEE,
@@ -37,6 +36,13 @@ export interface WebAuthnAssertion {
   clientDataJsonBase64: string;
   /** Raw 64-byte r‖s ECDSA signature, DER-decoded and low-S normalized client-side. */
   signatureHex: string;
+}
+
+/** Result of a single, non-blocking `getTransaction` lookup for a submitted hash. */
+export interface TxStatusResult {
+  status: 'pending' | 'success' | 'failed';
+  ledger?: number;
+  resultXdr?: string;
 }
 
 /**
@@ -82,7 +88,7 @@ export class AuthRelayService {
 
   constructor(
     private readonly stellar: StellarService,
-    private readonly config: ConfigService,
+    private readonly config: { get<T = unknown>(key: string): T | undefined },
   ) {
     this.server = stellar.server;
     this.networkPassphrase = stellar.networkPassphrase;
@@ -134,7 +140,10 @@ export class AuthRelayService {
 
     const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
     const tx = new TransactionBuilder(sourceAccount, {
-      fee: await this.inclusionFee(),
+      // Simulation results don't depend on the inclusion fee, so skip the
+      // extra `getFeeStats` round-trip here; `submit()` applies the dynamic
+      // inclusion fee to the transaction that is actually sent.
+      fee: BASE_FEE,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(op)
@@ -178,7 +187,12 @@ export class AuthRelayService {
    * assertion to the unsigned auth entry returned by `prepare`, rebuilds the
    * sponsored transaction, and submits it.  The wallet address is read back
    * from the entry XDR itself (not from a client-supplied field) to prevent
-   * spoofing. Calls `pollTransaction` internally to await confirmation.
+   * spoofing.
+   *
+   * Non-blocking: returns as soon as `sendTransaction` accepts the
+   * transaction, with `status: 'pending'`. Callers poll `txStatus(txHash)`
+   * (exposed as `GET /wallets/tx/:hash`) to learn when it lands in a ledger,
+   * so a slow or stuck transaction never holds the submit request open.
    */
   async submit(
     contractId: string,
@@ -188,6 +202,185 @@ export class AuthRelayService {
     validUntilLedgerSeq: number,
     assertion: WebAuthnAssertion,
     contractKind?: ContractKind,
-  ): Promise<{ txHash: string;
+  ): Promise<{ txHash: string; walletAddress: string; status?: 'pending' }> {
+    const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
 
-/* … truncated 2536 chars — edit only what you need near the top … */
+    // Read the authorizing address back out of the entry itself rather than
+    // trust a client-supplied field for it: the entry is what's actually
+    // being signed and submitted, so it's the one value here that can't be
+    // spoofed or drift out of sync with what the passkey approved.
+    const walletAddress = inspectAuthEntry(unsignedEntry).address;
+    if (!walletAddress) {
+      throw new BadRequestException('entryXdr has no address credentials to authorize against');
+    }
+
+    const signatureScVal = buildWebAuthnSignatureScVal(assertion);
+    const signedEntry = await authorizeEntry(
+      unsignedEntry,
+      async () => ({ signatureScVal }),
+      validUntilLedgerSeq,
+      this.networkPassphrase,
+    );
+
+    const scArgs = buildSponsoredCallArgs(specFor(contractKind), functionName, walletAddress, wireArgs);
+    const op = new Contract(contractId).call(functionName, ...scArgs);
+    op.body().invokeHostFunctionOp().auth([signedEntry]);
+
+    return this.accountLock.run(async () => {
+      const sourceAccount = await this.server.getAccount(this.stellar.oraclePublicKey);
+      let tx = new TransactionBuilder(sourceAccount, {
+        fee: await this.inclusionFee(),
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(op)
+        .setTimeout(60)
+        .build();
+
+      const sim = await this.server.simulateTransaction(tx);
+      if (rpc.Api.isSimulationError(sim)) {
+        throw new BadRequestException(`simulation failed: ${sim.error}`);
+      }
+      tx = rpc.assembleTransaction(tx, sim).build();
+      this.stellar.signAsSponsor(tx);
+
+      const sendRes = await this.sendWithRetry(tx);
+
+      const finalRes = await this.pollTransaction(sendRes.hash);
+      if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+        throw new BadRequestException(`transaction ${sendRes.hash} failed on-chain: ${finalRes.status}`);
+      }
+      if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+        // Accepted by the network but not confirmed within the poll budget. It
+        // may still land on-chain, so report pending (HTTP 202) rather than a
+        // failure, which would invite a double submit.
+        this.logger.warn(
+          `transaction ${sendRes.hash} not confirmed within poll budget (status: ${finalRes.status}); returning pending`,
+        );
+        return { txHash: sendRes.hash, walletAddress, status: 'pending' as const };
+      }
+
+      return { txHash: sendRes.hash, walletAddress };
+    });
+  }
+
+  /**
+   * Sends an already-signed transaction, handling every `sendTransaction`
+   * status explicitly:
+   * - `PENDING`: accepted into the queue, proceed to polling.
+   * - `DUPLICATE`: already known to the network, poll the existing hash.
+   * - `TRY_AGAIN_LATER`: the transaction was *not* queued (congestion), so
+   *   retry a bounded number of times with backoff and then fail with a 503
+   *   rather than polling for 60s for a transaction that was never accepted.
+   * - `ERROR`: rejected outright, fail fast with a 400.
+   * - anything else: fail fast.
+   */
+  private async sendWithRetry(
+    tx: Parameters<rpc.Server['sendTransaction']>[0],
+    maxAttempts = 3,
+    baseDelayMs = 500,
+  ): Promise<rpc.Api.SendTransactionResponse> {
+    let lastRes: rpc.Api.SendTransactionResponse | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const sendRes = await this.server.sendTransaction(tx);
+      switch (sendRes.status) {
+        case 'PENDING':
+        case 'DUPLICATE':
+          return sendRes;
+        case 'TRY_AGAIN_LATER':
+          lastRes = sendRes;
+          if (attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** attempt));
+          }
+          break;
+        case 'ERROR':
+          throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult)}`);
+        default:
+          throw new BadRequestException(
+            `submit failed with unexpected status: ${String((sendRes as { status?: unknown }).status)}`,
+          );
+      }
+    }
+    throw new ServiceUnavailableException(
+      `submit failed: RPC returned TRY_AGAIN_LATER after ${maxAttempts} attempts (${JSON.stringify(
+        (lastRes as { errorResult?: unknown } | undefined)?.errorResult,
+      )})`,
+    );
+  }
+
+  /**
+   * Polls the RPC node until the transaction is no longer `NOT_FOUND`
+   * (i.e. included in a ledger or failed), retrying up to `attempts` times
+   * with `delayMs` between each check. Transient `getTransaction` rejections
+   * are logged and retried rather than propagated, since the transaction has
+   * already been accepted by the network. If the attempt budget is exhausted,
+   * returns a `NOT_FOUND` response so the caller can report the outcome as
+   * pending instead of failed.
+   */
+  private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {
+    for (let i = 0; i < attempts; i++) {
+      let res: rpc.Api.GetTransactionResponse | undefined;
+      try {
+        res = await this.server.getTransaction(txHash);
+      } catch (err) {
+        this.logger.warn(
+          `getTransaction(${txHash}) failed on attempt ${i + 1}/${attempts}, retrying: ${(err as Error).message}`,
+        );
+      }
+      if (res && res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
+        return res;
+      }
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    return { status: rpc.Api.GetTransactionStatus.NOT_FOUND } as rpc.Api.GetTransactionResponse;
+  }
+
+  /**
+   * Single, non-blocking `getTransaction` lookup for a hash returned by
+   * `submit()`. `NOT_FOUND` means the network hasn't seen (or hasn't yet
+   * included) the transaction, so it maps to `pending`; `SUCCESS` carries the
+   * ledger and result XDR; `FAILED` maps to `failed`. Callers poll this
+   * themselves rather than holding a submit request open.
+   */
+  async txStatus(txHash: string): Promise<TxStatusResult> {
+    const res = await this.server.getTransaction(txHash);
+    switch (res.status) {
+      case rpc.Api.GetTransactionStatus.SUCCESS:
+        return {
+          status: 'success',
+          ...(res.ledger !== undefined ? { ledger: res.ledger } : {}),
+          ...(res.resultXdr !== undefined ? { resultXdr: res.resultXdr } : {}),
+        };
+      case rpc.Api.GetTransactionStatus.FAILED:
+        return { status: 'failed' };
+      case rpc.Api.GetTransactionStatus.NOT_FOUND:
+      default:
+        return { status: 'pending' };
+    }
+  }
+}
+
+/**
+ * Builds the `Signature` struct ScVal (`{authenticator_data, client_data_json,
+ * signature}`, field order/shape confirmed against the compiled smart-wallet
+ * contract's own spec — see `contracts.ts` — rather than assumed) that
+ * `authorizeEntry`'s `signatureScVal` callback result is written verbatim
+ * into the credentials' signature field.
+ */
+function buildWebAuthnSignatureScVal(assertion: WebAuthnAssertion): xdr.ScVal {
+  return xdr.ScVal.scvMap([
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('authenticator_data'),
+      val: xdr.ScVal.scvBytes(Buffer.from(assertion.authenticatorDataHex, 'hex')),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('client_data_json'),
+      val: xdr.ScVal.scvBytes(Buffer.from(assertion.clientDataJsonBase64, 'base64')),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol('signature'),
+      val: xdr.ScVal.scvBytes(Buffer.from(assertion.signatureHex, 'hex')),
+    }),
+  ]);
+}

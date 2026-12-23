@@ -1,4 +1,4 @@
-import { IsInt, IsNumberString, Min } from 'class-validator';
+import { IsInt, IsNumberString, Max, Min } from 'class-validator';
 
 /** No `strikePriceCents`/`expiry`/`gracePeriodSecs` — none exist on `polaris-perpetual`. See `CreateMarketDto` for the fee/liquidity fields' shared meaning. */
 export class CreatePerpetualDto {

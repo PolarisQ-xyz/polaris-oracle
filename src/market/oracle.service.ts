@@ -45,6 +45,9 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
   private available = false;
   private lastStateChangeAt: Date | undefined;
   private lastUpdateReceivedAt: Date | undefined;
+  private destroyed = false;
+  private retryTimer?: NodeJS.Timeout;
+  private retryDelayMs = RETRY_INITIAL_MS;
 
   constructor(private readonly config: ConfigService) {}
 
@@ -104,9 +107,11 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
         this.setAvailable(true);
       });
       this.setAvailable(true);
+      this.retryDelayMs = RETRY_INITIAL_MS;
     } catch (err) {
       this.logger.error(`failed to connect to Pyth Lazer: ${(err as Error).message}`);
       this.setAvailable(false);
+      this.scheduleRetry(token);
     }
   }
 
@@ -116,6 +121,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
       this.retryDelayMs = Math.min(this.retryDelayMs * 2, RETRY_MAX_MS);
       void this.connect(token);
     }, this.retryDelayMs);
+    this.retryTimer.unref();
   }
 
   onModuleDestroy(): void {
