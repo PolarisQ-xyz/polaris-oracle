@@ -42,7 +42,7 @@ export interface AppConfig {
   sessionTtlSecs: number;
   /** Derived from NODE_ENV=production by default, overridable for ops flexibility. See email-auth.controller.ts's cookieOptions(). */
   cookieSecure: boolean;
-  cookieSameSite: 'none' | 'lax';
+  cookieSameSite: 'none' | 'lax' | 'strict';
   emailProvider: string;
   resendApiKey: string | undefined;
   emailFrom: string;
@@ -192,6 +192,43 @@ function requireNumber(
 
 const HEX_32_BYTES = /^[0-9a-fA-F]{64}$/;
 
+const VALID_SAME_SITE = ['none', 'lax', 'strict'] as const;
+type SameSiteValue = (typeof VALID_SAME_SITE)[number];
+
+/**
+ * `COOKIE_SAMESITE` used to be cast straight to `'none' | 'lax'` with no
+ * check, so a typo like `nnone` only surfaced as an Express
+ * `option sameSite is invalid` throw inside the login handler — *after* the
+ * OTP had already been consumed. Validate up front, case-insensitively.
+ */
+function requireSameSite(name: string, raw: string | undefined, defaultValue: SameSiteValue): SameSiteValue {
+  if (raw === undefined || raw === '') return defaultValue;
+  const normalized = raw.trim().toLowerCase();
+  if (!(VALID_SAME_SITE as readonly string[]).includes(normalized)) {
+    throw new Error(
+      `[config] ${name} must be one of ${VALID_SAME_SITE.join(', ')} (case-insensitive), got ${JSON.stringify(raw)}`,
+    );
+  }
+  return normalized as SameSiteValue;
+}
+
+const NON_NEGATIVE_INTEGER_STRING = /^\d+$/;
+
+/**
+ * Validates an env var that must be a non-negative integer string (e.g.
+ * stroop amounts, which can exceed `Number.MAX_SAFE_INTEGER` and so are kept
+ * as strings). Throws naming the bad variable rather than letting a typo
+ * flow into on-chain comparisons.
+ */
+function requireNonNegativeIntegerString(name: string, defaultValue: string): string {
+  const raw = process.env[name];
+  const value = raw === undefined || raw === '' ? defaultValue : raw;
+  if (!NON_NEGATIVE_INTEGER_STRING.test(value)) {
+    throw new Error(`[config] ${name} must be a non-negative integer string, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
 /**
  * `emailWalletEncKeyHex` is passed straight into
  * `Buffer.from(keyHex, 'hex')` in `email-crypto.ts`, which silently
@@ -302,6 +339,25 @@ export default (): AppConfig => {
     .filter(Boolean);
   const emailWalletOrigin = process.env.EMAIL_WALLET_ORIGIN ?? 'http://localhost:3000';
 
+  // Cross-site (frontend on a different domain, e.g. Vercel) cookies need
+  // SameSite=None+Secure; same-site dev (localhost:3000 -> :3001) works
+  // fine with Lax and doesn't need Secure over plain http. Defaults off
+  // NODE_ENV so a production deploy without it set doesn't silently ship
+  // dev cookie flags; COOKIE_SECURE/COOKIE_SAMESITE override explicitly.
+  const cookieSecure = process.env.COOKIE_SECURE
+    ? process.env.COOKIE_SECURE === 'true'
+    : process.env.NODE_ENV === 'production';
+  const cookieSameSite = requireSameSite(
+    'COOKIE_SAMESITE',
+    process.env.COOKIE_SAMESITE,
+    process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+  );
+  if (cookieSameSite === 'none' && !cookieSecure) {
+    throw new Error(
+      '[config] COOKIE_SAMESITE=none requires COOKIE_SECURE=true — browsers silently drop SameSite=None cookies without Secure, so login would "succeed" but no session cookie would be stored',
+    );
+  }
+
   assertProductionReady({
     emailWalletOrigin,
     corsOrigins,
@@ -338,22 +394,24 @@ export default (): AppConfig => {
   faucetMaxPerHour: requireNumber('FAUCET_MAX_PER_HOUR', 3, { min: 0 }),
   walletDeployMaxPerHour: requireNumber('WALLET_DEPLOY_MAX_PER_HOUR', 5, { min: 0 }),
   settleFreshnessWindowSecs: requireNumber('SETTLE_FRESHNESS_WINDOW_SECS', 300, { min: 0 }),
+  settleTimeoutMs: requireNumber('SETTLE_TIMEOUT_MS', 30000, { min: 1 }),
+  settleRetryAttempts: requireNumber('SETTLE_RETRY_ATTEMPTS', 3, { min: 1, integer: true }),
+  settleRetryDelayMs: requireNumber('SETTLE_RETRY_DELAY_MS', 75000, { min: 0 }),
+  reconcileReadAttempts: requireNumber('RECONCILE_READ_ATTEMPTS', 3, { min: 1, integer: true }),
+  ledgerLagBufferMs: requireNumber('LEDGER_LAG_BUFFER_MS', 8000, { min: 0 }),
   // 32 bytes hex = AES-256-GCM key, encrypting custodial private keys at rest.
   emailWalletEncKeyHex: process.env.EMAIL_WALLET_ENC_KEY
     ? requireHex32Bytes('EMAIL_WALLET_ENC_KEY', process.env.EMAIL_WALLET_ENC_KEY)
     : devFallbackSecret('EMAIL_WALLET_ENC_KEY', 32),
   sessionJwtSecret: devFallbackSecret('SESSION_JWT_SECRET', 32),
-  sessionTtlSecs: Number(process.env.SESSION_TTL_SECS ?? 60 * 60 * 24 * 30), // 30 days
-  // Cross-site (frontend on a different domain, e.g. Vercel) cookies need
-  // SameSite=None+Secure; same-site dev (localhost:3000 -> :3001) works
-  // fine with Lax and doesn't need Secure over plain http. Defaults off
-  // NODE_ENV so a production deploy without it set doesn't silently ship
-  // dev cookie flags; COOKIE_SECURE/COOKIE_SAMESITE override explicitly.
-  cookieSecure: process.env.COOKIE_SECURE
-    ? process.env.COOKIE_SECURE === 'true'
-    : process.env.NODE_ENV === 'production',
-  cookieSameSite: (process.env.COOKIE_SAMESITE ??
-    (process.env.NODE_ENV === 'production' ? 'none' : 'lax')) as 'none' | 'lax',
+  // 7 days (down from 30) — sessions are revocable via `session_version`
+  // (see email-auth.service.ts), but a shorter default still bounds the
+  // blast radius of a leaked token. Routed through requireNumber so a typo
+  // like `30d` fails at boot instead of becoming NaN and breaking login
+  // after the OTP is consumed.
+  sessionTtlSecs: requireNumber('SESSION_TTL_SECS', 60 * 60 * 24 * 7, { min: 60, integer: true }),
+  cookieSecure,
+  cookieSameSite,
   // 'console' (default, logs the code — no real delivery) or 'resend'.
   emailProvider: process.env.EMAIL_PROVIDER ?? 'console',
   resendApiKey: process.env.RESEND_API_KEY,
@@ -389,5 +447,6 @@ export default (): AppConfig => {
   mockRedstoneContract: process.env.MOCK_REDSTONE_CONTRACT,
   redstoneMaxStalenessSecs: process.env.REDSTONE_MAX_STALENESS_SECS ?? '600',
   redstoneToleranceBps: requireNumber('REDSTONE_TOLERANCE_BPS', 150, { min: 0 }),
+  oracleMinBalanceStroops: requireNonNegativeIntegerString('ORACLE_MIN_BALANCE_STROOPS', '0'),
   };
 };

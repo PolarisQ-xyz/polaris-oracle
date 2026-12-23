@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runMigrations } from './schema-migrations';
+import { MIGRATIONS, runMigrations } from './schema-migrations';
 
 describe('runMigrations', () => {
   let dir: string;
@@ -33,5 +33,26 @@ describe('runMigrations', () => {
     expect(() => runMigrations(db, ['', 'ALTER TABLE t ADD COLUMN a TEXT; SELECT * FROM nope'])).toThrow();
     expect(db.pragma('user_version', { simple: true })).toBe(1);
     expect((db.pragma('table_info(t)') as { name: string }[]).map((c) => c.name)).toEqual(['id']);
+  });
+
+  it('real migrations add session_version to email_wallets with default 0', () => {
+    const db = new Database(join(dir, 'd.db'));
+    db.exec('CREATE TABLE email_wallets (email TEXT PRIMARY KEY)');
+    db.exec("INSERT INTO email_wallets (email) VALUES ('user@example.com')");
+
+    const version = runMigrations(db, MIGRATIONS);
+    expect(version).toBe(MIGRATIONS.length);
+    const cols = db.pragma('table_info(email_wallets)') as { name: string; dflt_value: string | null; notnull: number }[];
+    const sessionVersion = cols.find((c) => c.name === 'session_version');
+    expect(sessionVersion).toBeDefined();
+    expect(sessionVersion?.notnull).toBe(1);
+    expect(String(sessionVersion?.dflt_value)).toBe('0');
+    expect(db.prepare('SELECT session_version FROM email_wallets WHERE email = ?').get('user@example.com')).toEqual({
+      session_version: 0,
+    });
+
+    // Running the real migrations again is a no-op.
+    expect(runMigrations(db, MIGRATIONS)).toBe(MIGRATIONS.length);
+    expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length);
   });
 });

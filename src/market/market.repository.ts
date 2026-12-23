@@ -29,6 +29,19 @@ export interface TradeEventRow {
   recordedAt: number;
 }
 
+export type FeatureFlagName = 'hermes_fallback' | 'email_notifications';
+
+export interface FeatureFlag {
+  name: FeatureFlagName;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+const DEFAULT_FEATURE_FLAGS: Record<FeatureFlagName, boolean> = {
+  hermes_fallback: false,
+  email_notifications: false,
+};
+
 @Injectable()
 export class MarketRepository {
   constructor(@Inject(DATABASE) private readonly db: Database.Database) {
@@ -74,6 +87,11 @@ export class MarketRepository {
         recorded_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS trade_events_contract_id ON trade_events (contract_id, recorded_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS feature_flags (
+        name TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     runMigrations(this.db);
   }
@@ -277,6 +295,45 @@ export class MarketRepository {
          FROM factory_runs WHERE outcome = 'created' GROUP BY feed_id`,
       )
       .all() as any[];
+  }
+
+  isFeatureEnabled(name: FeatureFlagName): boolean {
+    const row = this.db
+      .prepare(`SELECT enabled FROM feature_flags WHERE name = ?`)
+      .get(name) as { enabled: number } | undefined;
+    if (!row) {
+      return DEFAULT_FEATURE_FLAGS[name] ?? false;
+    }
+    return row.enabled === 1;
+  }
+
+  setFeatureFlag(name: FeatureFlagName, enabled: boolean): FeatureFlag {
+    const updatedAt = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO feature_flags (name, enabled, updated_at)
+         VALUES (@name, @enabled, @updatedAt)
+         ON CONFLICT(name) DO UPDATE SET
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run({ name, enabled: enabled ? 1 : 0, updatedAt });
+    return { name, enabled, updatedAt };
+  }
+
+  listFeatureFlags(): FeatureFlag[] {
+    const rows = this.db
+      .prepare(`SELECT name, enabled, updated_at FROM feature_flags`)
+      .all() as { name: FeatureFlagName; enabled: number; updated_at: number }[];
+    const stored = new Map(rows.map((r) => [r.name, r]));
+    return (Object.keys(DEFAULT_FEATURE_FLAGS) as FeatureFlagName[]).map((name) => {
+      const row = stored.get(name);
+      return {
+        name,
+        enabled: row ? row.enabled === 1 : DEFAULT_FEATURE_FLAGS[name],
+        updatedAt: row ? row.updated_at : 0,
+      };
+    });
   }
 
   onModuleDestroy(): void {
