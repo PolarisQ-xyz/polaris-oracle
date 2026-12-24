@@ -1,6 +1,8 @@
 import { Controller, Get, Param, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+const HERMES_FETCH_TIMEOUT_MS = 8000;
+
 /**
  * Powers the frontend's live ticker via Pyth's Hermes HTTP endpoint —
  * separate from the Lazer WebSocket feed used for settlement. Hermes is a
@@ -21,7 +23,21 @@ export class PriceController {
   @Get(':feedId')
   async get(@Param('feedId') feedId: string) {
     const hermesUrl = this.config.get<string>('pythHermesUrl');
-    const res = await fetch(`${hermesUrl}/v2/updates/price/latest?ids[]=${encodeURIComponent(feedId)}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), HERMES_FETCH_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${hermesUrl}/v2/updates/price/latest?ids[]=${encodeURIComponent(feedId)}`, {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        throw new ServiceUnavailableException('Hermes timed out');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) {
       throw new ServiceUnavailableException(`Hermes price lookup failed: ${res.status}`);
     }
