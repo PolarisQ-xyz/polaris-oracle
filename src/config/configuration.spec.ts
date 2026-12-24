@@ -1,4 +1,8 @@
-import { DEFAULT_FEED_CATALOG, parseFeedCatalog } from './configuration';
+import configuration, {
+  DEFAULT_FEED_CATALOG,
+  parseEmailProvider,
+  parseFeedCatalog,
+} from './configuration';
 
 describe('parseFeedCatalog', () => {
   let warnSpy: jest.SpyInstance;

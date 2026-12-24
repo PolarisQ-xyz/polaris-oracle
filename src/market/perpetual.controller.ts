@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Logger, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, HttpCode, Logger, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PerpetualService } from './perpetual.service';
 import { StellarService } from './stellar.service';
@@ -112,7 +112,11 @@ export class PerpetualController {
     });
 
     const watched = this.perpetuals.watch(contractId);
-    this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/create ${contractId}: ${(err as Error).message}`);
+    }
     return { ...watched, initTxHash };
   }
 
