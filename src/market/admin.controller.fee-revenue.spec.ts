@@ -108,4 +108,46 @@ describe('AdminController.feeRevenue — bigint math, grouping, null-row skippin
     const spy = activity.getWalletActionsByFunction as jest.Mock;
     expect(spy).toHaveBeenCalledWith(['buy', 'sell']);
   });
+
+  describe('CSV export (issue #62)', () => {
+    it('returns CSV content with headers when format=csv', () => {
+      const rows: Partial<WalletActionRow>[] = [
+        { contract_id: 'CA', collateral_amount: '1000000', fee_bps: 50 },
+        { contract_id: 'CB', collateral_amount: '500000', fee_bps: 100 },
+      ];
+      const controller = makeController(rows);
+      const res = {
+        setHeader: jest.fn(),
+        send: jest.fn(),
+      };
+      controller.feeRevenue('csv', res as never);
+
+      expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'text/csv; charset=utf-8');
+      expect(res.setHeader).toHaveBeenCalledWith(
+        'Content-Disposition',
+        'attachment; filename="fee-revenue.csv"',
+      );
+      const body = res.send.mock.calls[0][0] as string;
+      const lines = body.trim().split('\n');
+      expect(lines[0]).toBe('contractId,stroops');
+      expect(lines).toContain('CA,5000');
+      expect(lines).toContain('CB,5000');
+    });
+
+    it('preserves JSON behavior when format is absent or not csv', () => {
+      const rows: Partial<WalletActionRow>[] = [
+        { contract_id: 'CA', collateral_amount: '1000000', fee_bps: 50 },
+      ];
+      const controller = makeController(rows);
+      const res = { setHeader: jest.fn(), send: jest.fn() };
+
+      const result = controller.feeRevenue(undefined, res as never);
+      expect(result.totalStroops).toBe('5000');
+      expect(res.send).not.toHaveBeenCalled();
+
+      const result2 = controller.feeRevenue('json', res as never);
+      expect(result2.totalStroops).toBe('5000');
+      expect(res.send).not.toHaveBeenCalled();
+    });
+  });
 });

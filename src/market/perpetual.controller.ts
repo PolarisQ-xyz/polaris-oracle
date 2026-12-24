@@ -112,7 +112,11 @@ export class PerpetualController {
     });
 
     const watched = this.perpetuals.watch(contractId);
-    this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/create ${contractId}: ${(err as Error).message}`);
+    }
     return { ...watched, initTxHash };
   }
 

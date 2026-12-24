@@ -8,6 +8,32 @@ import { AppModule } from './app.module';
 import { AppLoggerService } from './logger.service';
 import { RequestLoggerInterceptor } from './request-logger.interceptor';
 
+// Rolling uptime history for the public GET /status surface (#58).
+// Each entry records the outcome of a health probe so the status endpoint can
+// report a rolling uptime percentage without duplicating probe logic.
+interface UptimeSample {
+  timestamp: string;
+  healthy: boolean;
+}
+
+const UPTIME_WINDOW_MS = 24 * 60 * 60 * 1000;
+const uptimeSamples: UptimeSample[] = [];
+
+function recordUptimeSample(healthy: boolean): void {
+  const now = Date.now();
+  uptimeSamples.push({ timestamp: new Date(now).toISOString(), healthy });
+  const cutoff = now - UPTIME_WINDOW_MS;
+  while (uptimeSamples.length > 0 && Date.parse(uptimeSamples[0].timestamp) < cutoff) {
+    uptimeSamples.shift();
+  }
+}
+
+function computeUptimePercent(): number | null {
+  if (uptimeSamples.length === 0) return null;
+  const healthy = uptimeSamples.filter((s) => s.healthy).length;
+  return Math.round((healthy / uptimeSamples.length) * 10000) / 100;
+}
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { logger: new AppLoggerService() });
   app.useGlobalPipes(
