@@ -5,6 +5,7 @@ import {
   Get,
   HttpException,
   HttpStatus,
+  Param,
   Post,
   Query,
   Req,
@@ -15,6 +16,7 @@ import { StellarService } from './stellar.service';
 import { isValidStellarAddress } from './stellar-address';
 import { AuthRelayService } from './auth-relay.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
+import { SlidingWindowLimiter } from './sliding-window-limiter';
 import { TradeActivityRecorder } from './trade-activity-recorder.service';
 import { DeployWalletDto } from './dto/deploy-wallet.dto';
 import { ResolveWalletQueryDto } from './dto/resolve-wallet-query.dto';
@@ -34,6 +36,7 @@ export class WalletController {
     private readonly config: ConfigService,
     private readonly deployRateLimiter: WalletDeployRateLimiter,
     private readonly tradeRecorder: TradeActivityRecorder,
+    private readonly submitRateLimiter: SlidingWindowLimiter,
   ) {}
 
   /**
@@ -91,7 +94,12 @@ export class WalletController {
     return { address };
   }
 
-  /** Lets a caller keep polling a submitted tx's confirmation without holding the submit request open — see AuthRelayService.submit's doc comment. */
+  /**
+   * Polls a submitted transaction's confirmation status without holding the
+   * submit request open. `POST /wallets/tx/submit` returns `{ txHash, status:
+   * 'pending' }` as soon as the transaction is accepted by the network; callers
+   * then poll this route until `status` is `'success'` or `'failed'`.
+   */
   @Get('tx/:hash')
   async txStatus(@Param('hash') txHash: string) {
     if (!/^[0-9a-f]{64}$/i.test(txHash)) {
@@ -107,6 +115,9 @@ export class WalletController {
 
   @Post('tx/submit')
   async submit(@Body() dto: SubmitAuthDto) {
+    if (!this.submitRateLimiter.tryConsume(dto.walletAddress)) {
+      throw new HttpException('wallet submit rate limit exceeded — try again shortly', HttpStatus.TOO_MANY_REQUESTS);
+    }
     const result = await this.relay.submit(
       dto.contractId,
       dto.function,
@@ -130,6 +141,6 @@ export class WalletController {
       txHash: result.txHash,
       source: 'passkey',
     });
-    return { txHash: result.txHash };
+    return { txHash: result.txHash, status: 'pending' as const };
   }
 }

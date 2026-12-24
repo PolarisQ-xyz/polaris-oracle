@@ -1,6 +1,12 @@
 import { ConfigService } from '@nestjs/config';
 import { OracleService } from './oracle.service';
 
+const mockCreate = jest.fn();
+
+jest.mock('@pythnetwork/pyth-lazer-sdk', () => ({
+  PythLazerClient: { create: (...args: unknown[]) => mockCreate(...args) },
+}));
+
 function makeConfig(overrides: Record<string, unknown> = {}): ConfigService {
   const values: Record<string, unknown> = {
     pythLazerToken: 'test-token',
@@ -93,5 +99,82 @@ describe('OracleService — oracle status', () => {
     expect(svc.status.available).toBe(true);
     // lastStateChangeAt must have advanced.
     expect(svc.status.lastStateChangeAt).not.toBe(changeAt1);
+  });
+});
+
+describe('OracleService — reconnect backoff', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    mockCreate.mockReset();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('retries at 5s, 10s, 20s, ... capped at 5 minutes', async () => {
+    mockCreate.mockRejectedValue(new Error('connect failed'));
+
+    const svc = new OracleService(makeConfig());
+    await svc.onModuleInit();
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+
+    const expectedDelaysMs = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000];
+    for (let i = 0; i < expectedDelaysMs.length; i++) {
+      const delay = expectedDelaysMs[i];
+      // Just before the delay elapses, no new attempt should have happened.
+      await jest.advanceTimersByTimeAsync(delay - 1);
+      expect(mockCreate).toHaveBeenCalledTimes(i + 1);
+      // Once the delay elapses, the next attempt fires.
+      await jest.advanceTimersByTimeAsync(1);
+      expect(mockCreate).toHaveBeenCalledTimes(i + 2);
+    }
+
+    await svc.onModuleDestroy();
+  });
+
+  it('resets the backoff after a successful connect following a retry', async () => {
+    mockCreate
+      .mockRejectedValueOnce(new Error('connect failed'))
+      .mockRejectedValueOnce(new Error('connect failed'))
+      .mockResolvedValueOnce(makePythClient())
+      .mockRejectedValue(new Error('connect failed'));
+
+    const svc = new OracleService(makeConfig());
+    await svc.onModuleInit();
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+
+    // First retry after 5s.
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(mockCreate).toHaveBeenCalledTimes(2);
+
+    // Second retry after 10s.
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(mockCreate).toHaveBeenCalledTimes(3);
+
+    // Third retry after 20s succeeds; backoff should reset to 5s.
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(mockCreate).toHaveBeenCalledTimes(4);
+
+    // Next failure should be retried after the initial 5s delay again.
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(mockCreate).toHaveBeenCalledTimes(4);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(mockCreate).toHaveBeenCalledTimes(5);
+
+    await svc.onModuleDestroy();
+  });
+
+  it('onModuleDestroy cancels a pending retry so no further connect happens', async () => {
+    mockCreate.mockRejectedValue(new Error('connect failed'));
+
+    const svc = new OracleService(makeConfig());
+    await svc.onModuleInit();
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+
+    await svc.onModuleDestroy();
+
+    await jest.advanceTimersByTimeAsync(600_000);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
   });
 });
