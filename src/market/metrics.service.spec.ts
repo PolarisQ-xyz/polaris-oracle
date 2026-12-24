@@ -39,4 +39,14 @@ describe('MetricsService (issue #162)', () => {
     const text = svc.renderText();
     expect(text).toContain('polaris_relay_submit_total{outcome="success"} 10');
   });
+
+  it('emits HELP/TYPE metadata matching the _total sample name', () => {
+    svc.recordSettle('success');
+    const text = svc.renderText();
+    expect(text).toBe(
+      '# HELP polaris_settle_total Markets successfully settled\n' +
+        '# TYPE polaris_settle_total counter\n' +
+        'polaris_settle_total{outcome="success"} 1\n',
+    );
+  });
 });

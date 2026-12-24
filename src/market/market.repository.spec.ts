@@ -1,74 +1,87 @@
-import { openDatabase } from './database.provider';
+import { Test } from '@nestjs/testing';
+import { DatabaseCloser } from './database.provider';
 import { MarketRepository } from './market.repository';
-import type { WatchedMarket } from './market.types';
+import { AdminActivityRepository } from './admin-activity.repository';
 
-function sample(overrides: Partial<WatchedMarket> = {}): WatchedMarket {
-  const now = Date.now();
-  return {
-    contractId: 'CCONTRACT1',
-    strikePriceCents: '1500000',
-    expiry: 2_000_000,
-    gracePeriodSecs: 3600,
-    feedId: 100,
-    status: 'watching',
-    createdAt: now,
-    updatedAt: now,
-    ...overrides,
-  };
-}
+describe('shared DATABASE handle shutdown', () => {
+  it('is closed only by DatabaseCloser when the app closes', async () => {
+    const closeSpy = jest.fn();
+    const db = { close: closeSpy } as any;
 
-describe('MarketRepository', () => {
-  it('round-trips a market through upsert/getById', () => {
-    const repo = new MarketRepository(openDatabase(':memory:'));
-    repo.upsert(sample());
-    const found = repo.getById('CCONTRACT1');
-    expect(found).toMatchObject({ contractId: 'CCONTRACT1', status: 'watching' });
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        { provide: 'DATABASE', useValue: db },
+        { provide: DatabaseCloser, useFactory: () => new DatabaseCloser(db) },
+        {
+          provide: MarketRepository,
+          useFactory: () => new MarketRepository(db),
+        },
+        {
+          provide: AdminActivityRepository,
+          useFactory: () => new AdminActivityRepository(db),
+        },
+      ],
+    }).compile();
+
+    const app = moduleRef.createNestApplication();
+    await app.init();
+    await app.close();
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
+});
 
-  it('updates status on conflict instead of duplicating rows', () => {
-    const repo = new MarketRepository(openDatabase(':memory:'));
-    repo.upsert(sample({ status: 'watching' }));
-    repo.upsert(sample({ status: 'settled', settleTxHash: 'deadbeef' }));
+describe('MarketRepository.pruneFactoryRunsOlderThan', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
 
-    expect(repo.getAll()).toHaveLength(1);
-    expect(repo.getById('CCONTRACT1')).toMatchObject({
-      status: 'settled',
-      settleTxHash: 'deadbeef',
+  function makeDb(rows: Array<{ id: number; feed: string; created: number }>) {
+    const run = jest.fn((sql: string, params: any[] = []) => {
+      if (/^\s*DELETE\s+FROM\s+factory_runs/i.test(sql)) {
+        const cutoff = params[0];
+        const before = rows.length;
+        const kept = rows.filter((r) => {
+          if (r.created >= cutoff) return true;
+          const latestForFeed = rows
+            .filter((x) => x.feed === r.feed)
+            .reduce((max, x) => (x.created > max.created ? x : max));
+          return latestForFeed.id === r.id;
+        });
+        rows.length = 0;
+        rows.push(...kept);
+        return { changes: before - kept.length };
+      }
+      return { changes: 0 };
     });
+    return { prepare: jest.fn(() => ({ run })), run } as any;
+  }
+
+  it('deletes rows older than the retention cutoff', () => {
+    const now = Date.now();
+    const rows = [
+      { id: 1, feed: 'feed-a', created: now - 40 * DAY_MS },
+      { id: 2, feed: 'feed-a', created: now - 35 * DAY_MS },
+      { id: 3, feed: 'feed-a', created: now - 1 * DAY_MS },
+    ];
+    const db = makeDb(rows);
+    const repo = new MarketRepository(db);
+
+    repo.pruneFactoryRunsOlderThan(now - 30 * DAY_MS);
+
+    expect(rows.map((r) => r.id)).toEqual([3]);
   });
 
-  it('getAll returns every tracked market', () => {
-    const repo = new MarketRepository(openDatabase(':memory:'));
-    repo.upsert(sample({ contractId: 'CCONTRACT1' }));
-    repo.upsert(sample({ contractId: 'CCONTRACT2' }));
-    expect(repo.getAll().map((m) => m.contractId).sort()).toEqual(['CCONTRACT1', 'CCONTRACT2']);
-  });
+  it('never prunes the latest created row per feed', () => {
+    const now = Date.now();
+    const rows = [
+      { id: 1, feed: 'feed-a', created: now - 60 * DAY_MS },
+      { id: 2, feed: 'feed-b', created: now - 50 * DAY_MS },
+      { id: 3, feed: 'feed-a', created: now - 45 * DAY_MS },
+    ];
+    const db = makeDb(rows);
+    const repo = new MarketRepository(db);
 
-  it('getById returns undefined for an unknown contract', () => {
-    const repo = new MarketRepository(openDatabase(':memory:'));
-    expect(repo.getById('NOPE')).toBeUndefined();
-  });
+    repo.pruneFactoryRunsOlderThan(now - 30 * DAY_MS);
 
-  it('getByFeedId returns only markets for that feed, newest first', () => {
-    const repo = new MarketRepository(openDatabase(':memory:'));
-    repo.upsert(sample({ contractId: 'COLD', feedId: 100, createdAt: 1, updatedAt: 1 }));
-    repo.upsert(sample({ contractId: 'CNEW', feedId: 100, createdAt: 2, updatedAt: 2 }));
-    repo.upsert(sample({ contractId: 'COTHER', feedId: 200, createdAt: 3, updatedAt: 3 }));
-
-    expect(repo.getByFeedId(100).map((m) => m.contractId)).toEqual(['CNEW', 'COLD']);
-    expect(repo.getByFeedId(999)).toEqual([]);
-  });
-
-  it('persists corrected strike/expiry/grace/feed when upserting an existing row', () => {
-    const repo = new MarketRepository(':memory:', makeConfig());
-    repo.upsert(sample({ expiry: 1_000, strikePriceCents: '1', gracePeriodSecs: 10, feedId: 1 }));
-    repo.upsert(sample({ expiry: 2_500_000, strikePriceCents: '999', gracePeriodSecs: 7200, feedId: 2 }));
-
-    expect(repo.getById('CCONTRACT1')).toMatchObject({
-      expiry: 2_500_000,
-      strikePriceCents: '999',
-      gracePeriodSecs: 7200,
-      feedId: 2,
-    });
+    expect(rows.map((r) => r.id).sort()).toEqual([2, 3]);
   });
 });

@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Logger, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, HttpCode, Logger, NotFoundException, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PerpetualService } from './perpetual.service';
 import { StellarService } from './stellar.service';
@@ -18,17 +18,16 @@ import { CreatePerpetualDto } from './dto/create-perpetual.dto';
  * replacement" cycle to automate (a perpetual never expires), so creation
  * here is a one-shot admin action.
  */
-@Controller('perpetuals')
 /**
  * Admin action handlers for Perpetual lifecycle management.
  *
  * - `create`   : Deploys a new perpetual contract and registers it.
- *                Preconditions: valid DTO, vault funding available.
+ *                Preconditions: valid DTO, `NATIVE_XLM_SAC` configured.
  *                Side effects: on-chain deployment, repository insertion.
  *
  * - `doCheckpoint` : Records an informational price checkpoint on-chain.
  *                     Preconditions: perpetual must be active. Side effects:
- *                     on-chain `checkpoint` call, audit log entry.
+ *                     on-chain `record_price_checkpoint` call, audit log entry.
  *
  * - `terminate` : Winds down a perpetual, distributing remaining assets.
  *                Preconditions: perpetual in active state. Side effects:
@@ -38,6 +37,7 @@ import { CreatePerpetualDto } from './dto/create-perpetual.dto';
  * These admin routes are protected by `AdminGuard` because they modify
  * on‑chain state or internal tracking.
  */
+@Controller('perpetuals')
 export class PerpetualController {
   private readonly logger = new Logger(PerpetualController.name);
 
@@ -112,7 +112,11 @@ export class PerpetualController {
     });
 
     const watched = this.perpetuals.watch(contractId);
-    this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    try {
+      this.activity.recordAdminAction({ action: 'perpetual/create', targetContractId: contractId, paramsJson: JSON.stringify(dto), result: 'ok' });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity row for perpetual/create ${contractId}: ${(err as Error).message}`);
+    }
     return { ...watched, initTxHash };
   }
 
@@ -172,78 +176,4 @@ export class PerpetualController {
    * this perpetual. `checkpointQueue` closes the "this backend races
    * itself" case by serializing every `checkpoint()` call process-wide.
    * It can NOT close the remaining "a third party pokes the shared mock
-   * directly, off this backend entirely" window — the mock's own
-   * unauthenticated-by-design nature makes that structurally impossible
-   * to prevent from here; stated plainly rather than pretended away (see
-   * `polaris-oracle/README.md`'s "Perpetual markets" section).
-   */
-  @Post(':id/checkpoint')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  checkpoint(@Param('id') id: string) {
-    const next = this.checkpointQueue.then(() => this.doCheckpoint(id), () => this.doCheckpoint(id));
-    // Swallow this attempt's own rejection from the queue chain itself —
-    // otherwise an unhandled rejection warning fires even though the
-    // caller (below) does see and handle the real error via `next`.
-    this.checkpointQueue = next.catch(() => undefined);
-    return next;
-  }
-
-  private async doCheckpoint(id: string) {
-    const mockRedstoneContract = this.config.get<string>('mockRedstoneContract');
-    if (!mockRedstoneContract) {
-      throw new BadRequestException('MOCK_REDSTONE_CONTRACT must be configured to checkpoint a perpetual');
-    }
-    if (!this.oracle.isAvailable) {
-      throw new BadRequestException('Pyth Lazer is not available (PYTH_LAZER_TOKEN not configured?) — cannot checkpoint');
-    }
-    const feedId = this.config.get<number>('xlmUsdFeedId')!;
-    let payload: Buffer;
-    let priceCents: bigint | undefined;
-    try {
-      ({ payload, priceCents } = await this.oracle.waitForUpdate(feedId));
-    } catch (err) {
-      throw new BadRequestException(`Pyth Lazer update failed: ${(err as Error).message}`);
-    }
-    if (priceCents === undefined) {
-      throw new BadRequestException('Lazer update had no parsed price to refresh the mock RedStone leg with');
-    }
-    await this.stellar.refreshMockRedstonePrice(mockRedstoneContract, priceCents);
-    const txHash = await this.stellar.recordPriceCheckpoint(id, payload);
-    this.activity.recordAdminAction({ action: 'perpetual/checkpoint', targetContractId: id, result: txHash });
-    return { txHash, ...(await this.stellar.getPerpetualState(id)) };
-  }
-
-  @Post(':id/terminate')
-  @UseGuards(AdminGuard)
-  @HttpCode(200)
-  async terminate(@Param('id') id: string) {
-    await this.perpetuals.triggerTerminate(id);
-    const p = this.perpetuals.get(id);
-    // Best-effort admin-dashboard logging — same pattern (and same
-    // reasoning for never failing the request over it) as
-    // wallet.controller.ts's `submit` handler. `terminate`'s payout
-    // (0.5 collateral per complementary YES+NO pair, credited to
-    // `treasury`) isn't a swap fee like buy/sell, so it's logged as its
-    // own function kind rather than folded into fee-revenue accounting —
-    // see AdminController.feeRevenue()'s doc comment on why only
-    // buy/sell ever pay a fee.
-    this.activity.recordAdminAction({ action: 'perpetual/terminate', targetContractId: id, result: p?.terminateTxHash ?? 'pending' });
-    if (p?.terminateTxHash) {
-      try {
-        this.activity.recordWalletAction({
-          contractId: id,
-          walletAddress: this.stellar.deployerPublicKey,
-          functionName: 'terminate',
-          collateralAmount: undefined,
-          feeBps: undefined,
-          txHash: p.terminateTxHash,
-          source: 'admin',
-        });
-      } catch (err) {
-        this.logger.warn(`failed to record admin-activity row for tx ${p.terminateTxHash}: ${(err as Error).message}`);
-      }
-    }
-    return p;
-  }
-}
+   * directly, off this backend entirely" window — the mock's ow

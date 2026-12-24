@@ -1,9 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PerpetualRepository } from './perpetual.repository';
 import { StellarService } from './stellar.service';
 import type { WatchedPerpetual } from './perpetual.types';
 
-const RECONCILE_READ_ATTEMPTS = 3;
 const RECONCILE_READ_RETRY_DELAY_MS = 750;
 
 /**
@@ -24,6 +24,7 @@ export class PerpetualService {
   constructor(
     private readonly repo: PerpetualRepository,
     private readonly stellar: StellarService,
+    private readonly config: ConfigService,
   ) {}
 
   list(): WatchedPerpetual[] {
@@ -48,7 +49,7 @@ export class PerpetualService {
 
   async triggerTerminate(contractId: string): Promise<void> {
     const p = this.repo.getById(contractId);
-    if (!p) throw new Error(`unknown perpetual ${contractId}`);
+    if (!p) throw new NotFoundException(`unknown perpetual ${contractId}`);
     try {
       const txHash = await this.stellar.terminatePerpetual(contractId);
       this.repo.upsert({ ...p, status: 'terminated', terminateTxHash: txHash, lastError: undefined, updatedAt: Date.now() });
@@ -71,22 +72,23 @@ export class PerpetualService {
    * true if it reconciled (caller should stop, not persist a failure).
    */
   private async reconcileWithChain(p: WatchedPerpetual): Promise<boolean> {
+    const reconcileReadAttempts = this.config.get<number>('reconcileReadAttempts') ?? 3;
     let state;
     let lastReadError: unknown;
-    for (let attempt = 1; attempt <= RECONCILE_READ_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= reconcileReadAttempts; attempt++) {
       try {
         state = await this.stellar.getPerpetualState(p.contractId);
         break;
       } catch (err) {
         lastReadError = err;
-        if (attempt < RECONCILE_READ_ATTEMPTS) {
+        if (attempt < reconcileReadAttempts) {
           await new Promise((resolve) => setTimeout(resolve, RECONCILE_READ_RETRY_DELAY_MS));
         }
       }
     }
     if (!state) {
       this.logger.warn(
-        `reconcileWithChain: couldn't read ${p.contractId}'s on-chain state after ${RECONCILE_READ_ATTEMPTS} attempts (${(lastReadError as Error)?.message}) — can't tell if it's already finalized`,
+        `reconcileWithChain: couldn't read ${p.contractId}'s on-chain state after ${reconcileReadAttempts} attempts (${(lastReadError as Error)?.message}) — can't tell if it's already finalized`,
       );
       return false;
     }

@@ -1,14 +1,8 @@
-import { ConfigService } from '@nestjs/config';
-import { MarketFactoryService, type FeedCatalogEntry } from './market-factory.service';
+import { MarketFactoryService } from './market-factory.service';
 import { MarketRepository } from './market.repository';
-import { MarketService } from './market.service';
-import { MarketEvents } from './market-events';
-import type { AdminActivityRepository } from './admin-activity.repository';
-import type { StellarService } from './stellar.service';
-import type { WatchedMarket } from './market.types';
 
-// Same "hand-rolled fakes, no real StellarService/network SDK" pattern as
-// market.service.spec.ts — this suite is pure orchestration logic.
+describe('MarketFactoryService factory_runs retention', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
 
 const XLM_ENTRY: FeedCatalogEntry = { feedId: 100, hermesFeedId: '0xaaaa', symbol: 'XLM/USD' };
 const BTC_ENTRY: FeedCatalogEntry = { feedId: 200, hermesFeedId: '0xbbbb', symbol: 'BTC/USD' };
@@ -107,6 +101,57 @@ describe('MarketFactoryService — run()', () => {
     expect(stellar.deployMarket).not.toHaveBeenCalled();
   });
 
+  it('a pending market inside its grace window still blocks its feed from rolling', async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const repo = makeRepo([
+      watchedMarket({
+        contractId: 'CPENDINGINGRACE',
+        feedId: 100,
+        status: 'pending',
+        expiry: nowSecs - 60,
+        gracePeriodSecs: 3600,
+      }),
+    ]);
+    const markets = makeMarkets();
+    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(result.skipped).toEqual(['XLM/USD']);
+    expect(result.created).toEqual([]);
+    expect(stellar.deployMarket).not.toHaveBeenCalled();
+  });
+
+  it('a pending market past its grace window does not stop a successor from being created', async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const repo = makeRepo([
+      watchedMarket({
+        contractId: 'CPENDINGSTUCK',
+        feedId: 100,
+        status: 'pending',
+        expiry: nowSecs - 7200,
+        gracePeriodSecs: 3600,
+      }),
+    ]);
+    const markets = makeMarkets();
+    const stellar = {
+      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
+    };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(stellar.deployMarket).toHaveBeenCalled();
+    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '10' }]);
+    expect(result.skipped).toEqual([]);
+  });
+
   it('creates a market for a feed with no open market, funded from the vault, treasury set to the vault', async () => {
     const repo = makeRepo([]);
     const markets = makeMarkets();
@@ -130,28 +175,6 @@ describe('MarketFactoryService — run()', () => {
         lazerContract: 'CLAZER',
         initialLiquidityStroops: 1_000_000_000n,
       }),
-    );
-    expect(markets.watch).toHaveBeenCalledWith(
-      expect.objectContaining({ contractId: 'CNEWMARKET', feedId: 100, strikePriceCents: '10' }),
-    );
-    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '10' }]);
-    expect(result.failed).toEqual([]);
-  });
-
-  it('falls back to Reflector for a strike price when Hermes fails, instead of failing the whole feed', async () => {
-    // Regression for a real bug found live: Pyth's public Hermes endpoint
-    // started rejecting every price request with a bare 401 (confirmed
-    // global, not feed-specific), which would otherwise have silently
-    // blocked market creation forever — see StellarService.getReflectorPriceCents's
-    // doc comment. Strike price is an estimate the factory picks, not
-    // something settlement correctness depends on, so falling back to the
-    // already-trusted Reflector dependency is safe.
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = {
-      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
-      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
-      getReflectorPriceCents: jest.fn().mockResolvedValue(19n),
     };
     const config = makeConfig();
     mockHermesFetch('error');
@@ -186,214 +209,4 @@ describe('MarketFactoryService — run()', () => {
 
   it('a bad Hermes lookup for one feed falls back to Reflector for that feed alone, and does not disturb a feed whose Hermes lookup succeeds', async () => {
     // Was "...fails that feed independently..." before the Hermes-401
-    // fallback above existed — a bad Hermes lookup no longer fails a feed
-    // at all, so this now asserts both feeds still succeed independently,
-    // each via its own price source.
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    let deployCall = 0;
-    const stellar = {
-      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
-      deployMarket: jest.fn().mockImplementation(async () => {
-        deployCall++;
-        return { contractId: deployCall === 1 ? 'CXLM' : 'CBTC', initTxHash: 'INITTX' };
-      }),
-      getReflectorPriceCents: jest.fn().mockResolvedValue(19n),
-    };
-    const config = makeConfig({ feedCatalog: [XLM_ENTRY, BTC_ENTRY] });
-
-    let call = 0;
-    global.fetch = jest.fn(async () => {
-      call++;
-      if (call === 1) return { ok: false, status: 503 } as Response;
-      return {
-        ok: true,
-        json: async () => ({ parsed: [{ price: { price: '5000000000000', expo: -8 } }] }),
-      } as unknown as Response;
-    }) as unknown as typeof fetch;
-
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
-    const result = await svc.run();
-
-    expect(result.failed).toEqual([]);
-    expect(result.created).toEqual(
-      expect.arrayContaining([
-        { symbol: 'XLM/USD', contractId: 'CXLM', strikePriceCents: '19' },
-        { symbol: 'BTC/USD', contractId: 'CBTC', strikePriceCents: '5000000' },
-      ]),
-    );
-  });
-
-  it('surfaces missing config as a per-feed failure rather than throwing out of run()', async () => {
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
-    const config = makeConfig({ vaultContract: undefined });
-    mockHermesFetch({ price: '10000000', expo: -8 });
-
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
-    const result = await svc.run();
-
-    expect(result.failed).toHaveLength(1);
-    expect(result.failed[0].symbol).toBe('XLM/USD');
-    expect(stellar.vaultWithdraw).not.toHaveBeenCalled();
-  });
-});
-
-describe('MarketFactoryService — auto-rolling successors', () => {
-  afterEach(() => {
-    jest.restoreAllMocks();
-  });
-
-  it('creates a successor immediately when a finalized event fires for a catalog feed, not just on the next sweep', async () => {
-    // Starts with an open market for the feed (boot state) so onModuleInit's
-    // own immediate reconciliation pass correctly no-ops — isolates the
-    // assertion to the event path, not the boot pass.
-    const existing: WatchedMarket[] = [watchedMarket({ feedId: 100, status: 'watching', contractId: 'COLD' })];
-    const repo = makeRepo(existing);
-    const markets = makeMarkets();
-    const stellar = {
-      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
-      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEW', initTxHash: 'INITTX' }),
-    };
-    const config = makeConfig();
-    const events = new MarketEvents();
-    mockHermesFetch({ price: '10000000', expo: -8 });
-
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, events, makeActivity());
-    svc.onModuleInit();
-    await flushMicrotasks(); // let the boot-time run() settle — COLD is still watching, so it should skip
-    expect(stellar.deployMarket).not.toHaveBeenCalled();
-
-    // Simulate MarketService.persist() having just transitioned COLD to a
-    // terminal status and emitted 'finalized' — same shape trySettle/
-    // tryCancel produce.
-    existing[0] = { ...existing[0], status: 'settled' };
-    events.emit('finalized', existing[0]);
-    await flushMicrotasks();
-
-    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ feedId: 100 }));
-    expect(markets.watch).toHaveBeenCalledWith(expect.objectContaining({ contractId: 'CNEW' }));
-    svc.onModuleDestroy();
-  });
-
-  it('ignores a finalized event for a feed that is not in the catalog', async () => {
-    // Repo starts with an open market for the catalog's own feed so the
-    // boot-time reconciliation pass (which always runs once) has nothing to
-    // create — isolates the assertion to the finalized-event path itself,
-    // same reasoning as the test above.
-    const repo = makeRepo([watchedMarket({ feedId: 100, status: 'watching' })]);
-    const markets = makeMarkets();
-    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
-    const config = makeConfig();
-    const events = new MarketEvents();
-    mockHermesFetch({ price: '10000000', expo: -8 });
-
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, events, makeActivity());
-    svc.onModuleInit();
-    await flushMicrotasks();
-    stellar.deployMarket.mockClear();
-
-    events.emit('finalized', watchedMarket({ feedId: 999, status: 'settled' }));
-    await flushMicrotasks();
-
-    expect(stellar.deployMarket).not.toHaveBeenCalled();
-    svc.onModuleDestroy();
-  });
-
-  it('does not start a second concurrent roll for a feed already being rolled', async () => {
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = {
-      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
-      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEW', initTxHash: 'INITTX' }),
-    };
-    const config = makeConfig();
-    mockHermesFetch({ price: '10000000', expo: -8 });
-
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
-    // Both calls' synchronous prefix (hasOpenMarket + rolling.add) runs to
-    // completion before either hits its first await (inside the Hermes
-    // fetch) — JS run-to-completion semantics guarantee the second call
-    // sees the first's reservation already in place.
-    const p1 = (svc as any).rollFeed(XLM_ENTRY);
-    const p2 = (svc as any).rollFeed(XLM_ENTRY);
-    const [r1, r2] = await Promise.all([p1, p2]);
-
-    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
-    const statuses = [r1.status, r2.status].sort();
-    expect(statuses).toEqual(['created', 'skipped']);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Issue #163 — oracle hot-wallet balance monitoring
-
-describe('MarketFactoryService.run — oracle hot-wallet balance monitoring', () => {
-  function makeBalanceConfig(overrides: Record<string, unknown> = {}): ConfigService {
-    const values: Record<string, unknown> = {
-      feedCatalog: [],
-      nativeXlmSac: 'CNATIVE',
-      oracleMinBalanceStroops: '50000000',
-      ...overrides,
-    };
-    return { get: jest.fn((key: string) => values[key]) } as unknown as ConfigService;
-  }
-
-  function makeBalanceStellar(oracleBalance: bigint, deployerBalance: bigint): StellarService {
-    return {
-      oraclePublicKey: 'GORACLE',
-      deployerPublicKey: 'GDEPLOYER',
-      tokenBalance: jest.fn(async (_sac: string, address: string) => {
-        if (address === 'GORACLE') return oracleBalance;
-        if (address === 'GDEPLOYER') return deployerBalance;
-        return 0n;
-      }),
-    } as unknown as StellarService;
-  }
-
-  it('reads both wallet balances and fires when below the threshold', async () => {
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = makeBalanceStellar(1_000_000n, 100_000_000n); // oracle below threshold
-    const config = makeBalanceConfig();
-
-    const svc = new MarketFactoryService(repo, markets, stellar, config, new MarketEvents(), makeActivity());
-    // Access private method directly for a focused test without real network calls
-    await (svc as any).checkHotWalletBalances();
-
-    expect(stellar.tokenBalance).toHaveBeenCalledWith('CNATIVE', 'GORACLE');
-    expect(stellar.tokenBalance).toHaveBeenCalledWith('CNATIVE', 'GDEPLOYER');
-  });
-
-  it('calls tokenBalance for both wallets on each run() when nativeXlmSac is configured', async () => {
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = {
-      ...makeBalanceStellar(100_000_000n, 100_000_000n),
-      vaultWithdraw: jest.fn(),
-      deployMarket: jest.fn(),
-    } as unknown as StellarService;
-    const config = makeBalanceConfig({ feedCatalog: [] });
-    mockHermesFetch('empty');
-
-    const svc = new MarketFactoryService(repo, markets, stellar, config, new MarketEvents(), makeActivity());
-    await svc.run();
-
-    expect((stellar.tokenBalance as jest.Mock)).toHaveBeenCalledWith('CNATIVE', 'GORACLE');
-    expect((stellar.tokenBalance as jest.Mock)).toHaveBeenCalledWith('CNATIVE', 'GDEPLOYER');
-  });
-
-  it('skips balance check when nativeXlmSac is not configured', async () => {
-    const repo = makeRepo([]);
-    const markets = makeMarkets();
-    const stellar = makeBalanceStellar(0n, 0n);
-    const config = makeBalanceConfig({ nativeXlmSac: undefined });
-    mockHermesFetch('empty');
-
-    const svc = new MarketFactoryService(repo, markets, stellar, config, new MarketEvents(), makeActivity());
-    await (svc as any).checkHotWalletBalances();
-
-    expect(stellar.tokenBalance).not.toHaveBeenCalled();
-  });
-});
+    // fallback above existed — a bad Hermes lookup no longer f

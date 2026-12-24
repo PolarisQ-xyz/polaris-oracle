@@ -17,6 +17,7 @@ export class EmailAuthError extends Error {}
 interface SessionClaims {
   email: string;
   address: string;
+  sessionVersion: number;
 }
 
 /** Session JWTs are signed and verified with exactly this algorithm, issuer, and audience pinned — without pinning, `jwt.verify` accepts any algorithm/issuer/audience the token itself claims, which is how "alg: none" and cross-service token-confusion attacks happen. */
@@ -95,6 +96,13 @@ export class EmailAuthService {
     if (!row) {
       throw new EmailAuthError('No code was requested for this email, or it already expired. Request a new one.');
     }
+    if (Date.now() > row.expires_at) {
+      // Expiry is checked before attempts so a locked-out row is cleared once
+      // its TTL passes instead of rejecting forever: the lockout is
+      // time-bounded, and the next requestCode issues a fresh attempts=0 row.
+      this.repo.deleteCode(normalized);
+      throw new EmailAuthError('This code expired. Request a new one.');
+    }
     const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
     if (row.attempts >= maxAttempts) {
       // Do NOT delete the row here: deleting it would let a caller simply
@@ -103,22 +111,26 @@ export class EmailAuthService {
       // place until it naturally expires.
       throw new EmailAuthError('Too many incorrect attempts. Request a new code once this one expires.');
     }
-    if (Date.now() > row.expires_at) {
-      this.repo.deleteCode(normalized);
-      throw new EmailAuthError('This code expired. Request a new one.');
-    }
     if (!timingSafeEqual(Buffer.from(hashCode(code)), Buffer.from(row.code_hash))) {
       this.repo.incrementAttempts(normalized);
       throw new EmailAuthError('Incorrect code.');
     }
-    this.repo.deleteCode(normalized);
 
+    // Do NOT consume the code before the wallet exists: `getOrCreateWallet`
+    // makes an on-chain `deployWallet` call on first login, and a transient
+    // RPC failure there would otherwise burn a correctly-typed code and force
+    // the user through a new email plus the resend cooldown. The code is
+    // consumed only once the wallet and session are in place.
     const address = await this.getOrCreateWallet(normalized);
     const sessionToken = this.issueSessionToken(normalized, address);
+    const consumed = this.repo.consumeCode(normalized);
+    if (!consumed) {
+      throw new EmailAuthError('This code has already been used. Request a new one.');
+    }
     return { address, sessionToken };
   }
 
-  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, or absent). */
+  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, revoked, or absent). */
   verifySession(token: string | undefined): SessionClaims | null {
     if (!token) return null;
     try {
@@ -127,10 +139,19 @@ export class EmailAuthService {
         issuer: SESSION_JWT_ISSUER,
         audience: SESSION_JWT_AUDIENCE,
       }) as SessionClaims;
-      return { email: claims.email, address: claims.address };
+      const walletRow = this.repo.getWallet(claims.email);
+      if (!walletRow) return null;
+      const currentVersion = walletRow.session_version ?? 0;
+      if (currentVersion !== claims.sessionVersion) return null;
+      return { email: claims.email, address: claims.address, sessionVersion: claims.sessionVersion };
     } catch {
       return null;
     }
+  }
+
+  /** Revokes every existing session for `email` by bumping its session version — tokens minted before the bump fail `verifySession`. */
+  logoutEverywhere(email: string): void {
+    this.repo.bumpSessionVersion(canonicalizeEmail(email));
   }
 
   /** Signs and submits a sponsored contract call on behalf of `email`'s custodial wallet — the email-login equivalent of the frontend's `callAsWallet` + a browser passkey prompt, minus the browser. */
