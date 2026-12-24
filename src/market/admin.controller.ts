@@ -1,5 +1,6 @@
-import { Controller, Get, Logger, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Logger, Post, Query, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { StrKey } from '@stellar/stellar-sdk';
 import { AdminGuard } from './admin.guard';
 import { MarketRepository } from './market.repository';
 import { MarketFactoryService } from './market-factory.service';
@@ -13,13 +14,20 @@ const DEFAULT_LIST_LIMIT = 50;
 /** Default low-balance warning threshold: 10 XLM in stroops (issue #163). */
 const DEFAULT_ORACLE_MIN_BALANCE_STROOPS = 100_000_000n;
 
-function maskEmail(email: string): string {
+export function maskEmail(email: string): string {
   const at = email.indexOf('@');
   if (at <= 0) return '***';
   const local = email.slice(0, at);
   const domain = email.slice(at);
   const visible = local.slice(0, 1);
   return `${visible}***${domain}`;
+}
+
+function csvEscape(value: string): string {
+  if (/[",\n\r]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
 }
 
 /**
@@ -49,7 +57,7 @@ export class AdminController {
   ) {}
 
   @Get('overview')
-  async overview() {
+  async overview(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const allMarkets = this.markets.getAll();
     const marketsByStatus: Record<string, number> = {};
     for (const m of allMarkets) {
@@ -74,7 +82,7 @@ export class AdminController {
       perpetualsByStatus[p.status] = (perpetualsByStatus[p.status] ?? 0) + 1;
     }
 
-    return {
+    const report = {
       totalMarkets: allMarkets.length,
       marketsByStatus,
       totalPerpetuals: allPerpetuals.length,
@@ -84,6 +92,63 @@ export class AdminController {
       settlementChecksByOutcome: this.activity.countSettlementChecksByOutcome(),
       factoryPaused: this.factory.isPaused(),
     };
+
+    if (format === 'csv') {
+      const lines = ['field,value'];
+      for (const [key, value] of Object.entries(report)) {
+        const cell = value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+        lines.push(`${csvEscape(key)},${csvEscape(cell)}`);
+      }
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="overview.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
+  }
+
+  /**
+   * Rebuilds tracked `markets`/`perpetuals` rows from live on-chain state
+   * (`get_market()`) for a list of known contract IDs — the recovery path
+   * for "SQLite file is gone or corrupted but the chain is fine" (issue #51).
+   *
+   * Only fields independently re-derivable from the contract are restored
+   * (admin, collateral, status, pool reserves); internal bookkeeping such
+   * as `lastError` is intentionally left untouched.
+   */
+  @Post('resync')
+  async resync(@Query('contractIds') contractIds?: string) {
+    const ids = (contractIds ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+
+    if (ids.length === 0) {
+      return { ok: false as const, error: 'contractIds query parameter is required' };
+    }
+
+    const resynced: string[] = [];
+    const failed: { contractId: string; error: string }[] = [];
+
+    for (const contractId of ids) {
+      try {
+        const onChain = await this.stellar.getMarket(contractId);
+        if (!onChain) {
+          failed.push({ contractId, error: 'market not found on-chain' });
+          continue;
+        }
+        this.markets.upsertFromChain(contractId, onChain);
+        resynced.push(contractId);
+      } catch (err) {
+        const message = (err as Error).message;
+        this.logger.warn(`resync failed for ${contractId}: ${message}`);
+        failed.push({ contractId, error: message });
+      }
+    }
+
+    return { ok: failed.length === 0, resynced, failed };
   }
 
   /**
@@ -99,7 +164,7 @@ export class AdminController {
    * silently overcount.
    */
   @Get('fee-revenue')
-  feeRevenue() {
+  feeRevenue(@Query('format') format?: string, @Res({ passthrough: true }) res?: any) {
     const rows = this.activity.getWalletActionsByFunction(['buy', 'sell']);
     let totalStroops = 0n;
     const byMarket = new Map<string, bigint>();
@@ -109,7 +174,7 @@ export class AdminController {
       totalStroops += fee;
       byMarket.set(row.contract_id, (byMarket.get(row.contract_id) ?? 0n) + fee);
     }
-    return {
+    const report = {
       totalStroops: totalStroops.toString(),
       byMarket: [...byMarket.entries()].map(([contractId, stroops]) => ({
         contractId,
@@ -122,20 +187,47 @@ export class AdminController {
       // data is itself useful signal (it shows the estimate may be low).
       sampleSize: rows.length,
     };
+
+    if (format === 'csv') {
+      const lines = ['contractId,stroops'];
+      for (const entry of report.byMarket) {
+        lines.push(`${csvEscape(entry.contractId)},${csvEscape(entry.stroops)}`);
+      }
+      lines.push(`TOTAL,${csvEscape(report.totalStroops)}`);
+      if (res) {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="fee-revenue.csv"');
+      }
+      return lines.join('\n');
+    }
+
+    return report;
   }
 
   /** No deposit history — deposits are operator-initiated directly via the Stellar CLI, never touching this backend. Withdrawals below are only the ones this backend itself made (market-factory seed funding). */
   @Get('treasury')
-  async treasury(@Query('limit') limit?: string) {
+  async treasury(
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Res({ passthrough: true }) res?: any,
+  ) {
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
-      return { configured: false as const };
+      const unconfigured = { configured: false as const };
+      if (format === 'csv') {
+        if (res) {
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="treasury.csv"');
+        }
+        return 'configured\nfalse';
+      }
+      return unconfigured;
     }
     const [balance, totalDeposited] = await Promise.all([
       this.stellar.vaultBalance(vaultContract),
       this.stellar.vaultTotalDeposited(vaultContract),
     ]);
-    return {
+    const report = {
       configured: true as const,
       vaultContract,
       balanceStroops: balance.toString(),
@@ -143,24 +235,42 @@ export class AdminController {
       recentWithdrawals: this.activity.getRecentVaultFlows(parseLimit(limit)),
       failedRedemptions: this.activity.getFailedVaultRedemptions(),
     };
-  }
 
   /** Manually retries a vault redemption (redeem_from_market) that failed automatically on a market's 'finalized' event. */
-  @Get('treasury/retry-redeem')
-  async retryRedeem(@Query('marketContractId') marketContractId: string) {
+  @Post('treasury/retry-redeem')
+  async retryRedeem(@Body() body: { marketContractId?: string }) {
+    const marketContractId = body?.marketContractId;
+    if (!marketContractId || !StrKey.isValidContract(marketContractId)) {
+      throw new BadRequestException('marketContractId must be a valid contract StrKey');
+    }
     const vaultContract = this.config.get<string>('vaultContract');
     if (!vaultContract) {
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: 'VAULT_CONTRACT not configured',
+      });
       return { ok: false as const, error: 'VAULT_CONTRACT not configured' };
     }
     try {
+      const balanceBefore = await this.stellar.vaultBalance(vaultContract);
       const txHash = await this.stellar.vaultRedeemFromMarket(vaultContract, marketContractId);
+      const balanceAfter = await this.stellar.vaultBalance(vaultContract);
+      const amountStroops = (balanceAfter - balanceBefore).toString();
       this.activity.recordVaultFlow({
         vaultContractId: vaultContract,
-        amountStroops: '0',
+        amountStroops,
         marketContractId,
         txHash,
         direction: 'in',
         status: 'ok',
+      });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'ok',
+        detail: txHash,
       });
       return { ok: true as const, txHash };
     } catch (err) {
@@ -174,116 +284,48 @@ export class AdminController {
         status: 'failed',
         error: message,
       });
+      this.activity.recordAdminAction({
+        action: 'retry-redeem',
+        target: marketContractId,
+        outcome: 'error',
+        detail: message,
+      });
       return { ok: false as const, error: message };
     }
+
+    return report;
   }
 
   /**
-   * Passkey-wallet coverage here means "seen since this dashboard shipped,"
-   * not exhaustive — there's no registry, on-chain or off, of every passkey
-   * wallet ever deployed (see `wallet.controller.ts`'s `deploy` handler,
-   * which never persists anything). Email wallets ARE exhaustive, since
-   * every one is created through and recorded by this backend.
+   * Paginated wallet listing (issue #317). Both lists are bounded by
+   * `limit` (capped via `parseLimit`) and accept a `before` created_at
+   * cursor so the dashboard can page through without loading every row.
    */
   @Get('wallets')
-  wallets() {
-    const passkeyAddresses = this.activity.getDistinctWalletAddresses();
-    const emailWallets = this.emailWallets.getAllWallets().map((w) => ({
-      // Mask the email (j***@example.com) to minimise exposure in dashboard
-      // screenshots and browser dev-tools. Full emails remain in the DB for ops.
-      email: maskEmail(w.email),
-      address: w.address,
-      createdAt: w.created_at,
-      // Deliberately not returning encrypted_private_key/public_key_hex —
-      // this endpoint is for the dashboard's own display, not a credential
-      // export, even though it's already AdminGuard-gated.
-    }));
-    return { passkeyAddressesSeen: passkeyAddresses, emailWallets };
-  }
-
-  /**
-   * Returns live Stellar network health merged with deployed contract addresses,
-   * WASM hashes, and oracle/deployer public keys — aggregated from StellarService
-   * and ConfigService so the dashboard has a single endpoint for infrastructure status.
-   */
-  @Get('network')
-  async network() {
-    const minBalanceStroops =
-      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
-
-    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
-      this.stellar.getNetworkHealth(),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
-      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
-    ]);
-
-    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
-      );
-    }
-    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
-      this.logger.warn(
-        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
-        'Deployer hot-wallet XLM balance is below the minimum threshold',
-      );
-    }
-
+  wallets(@Query('limit') limit?: string, @Query('before') before?: string) {
+    const parsedLimit = parseLimit(limit);
+    const cursor = before && before.trim() ? before.trim() : undefined;
+    const distinctAddresses = this.activity.getDistinctWalletAddresses(parsedLimit, cursor);
+    const emailWallets = this.emailWallets.getWalletSummaries(parsedLimit, cursor);
     return {
-      ...health,
-      oracleStatus: this.oracle.status,
-      oraclePublicKey: this.stellar.oraclePublicKey,
-      oracleBalanceStroops: oracleBalanceStroops?.toString() ?? null,
-      deployerPublicKey: this.stellar.deployerPublicKey,
-      deployerBalanceStroops: deployerBalanceStroops?.toString() ?? null,
-      contracts: {
-        vaultContract: this.config.get<string>('vaultContract'),
-        lazerContract: this.config.get<string>('lazerContract'),
-        reflectorContract: this.config.get<string>('reflectorContract'),
-        nativeXlmSac: this.config.get<string>('nativeXlmSac'),
-        smartWalletFactoryContract: this.config.get<string>('smartWalletFactoryContract'),
-      },
-      wasmHashes: {
-        market: this.config.get<string>('marketWasmHash'),
-        perpetual: this.config.get<string>('perpetualWasmHash'),
-        smartWallet: this.config.get<string>('smartWalletWasmHash'),
-      },
+      distinctAddresses,
+      emailWallets: emailWallets.map((w) => ({
+        email: maskEmail(w.email),
+        address: w.address,
+        createdAt: w.created_at,
+      })),
+      limit: parsedLimit,
+      before: cursor ?? null,
     };
   }
 
   /**
-   * This will render empty in any environment without a real
-   * `PYTH_LAZER_TOKEN` configured — `OracleService.isAvailable` is `false`,
-   * so `trySettle` always takes the cancel-fallback branch and never
-   * reaches the cross-check that populates this table at all. That's
-   * expected, not a bug in this endpoint; the frontend's empty state should
-   * say so rather than imply something's broken.
+   * Parses a `limit` query param, clamping to `[1, DEFAULT_LIST_LIMIT]`.
+   * Non-numeric or missing values fall back to the default.
    */
-  @Get('settlement-checks')
-  settlementChecks(@Query('limit') limit?: string) {
-    return { checks: this.activity.getRecentSettlementChecks(parseLimit(limit)) };
+  private static parseLimit(limit?: string): number {
+    const n = Number(limit);
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIST_LIMIT;
+    return Math.min(Math.floor(n), DEFAULT_LIST_LIMIT);
   }
-
-  @Get('factory')
-  factory(@Query('limit') limit?: string) {
-    return {
-      recentRuns: this.markets.getRecentFactoryRuns(parseLimit(limit)),
-      lastSuccessPerFeed: this.markets.getLastSuccessPerFeed(),
-    };
-  }
-}
-
-function parseLimit(raw: string | undefined): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 500 ? n : DEFAULT_LIST_LIMIT;
-}
-
-function maskEmail(email: string): string {
-  const at = email.indexOf('@');
-  if (at <= 0) return '***';
-  const local = email.slice(0, at);
-  const domain = email.slice(at);
-  const visible = local.slice(0, 1);
-  return `${visible}***${domain}`;
 }

@@ -77,3 +77,44 @@ export class AdminGuard implements CanActivate {
     return timingSafeEqual(bufA, bufB);
   }
 }
+
+/**
+ * Authenticates a partner/integrator API key from the `x-api-key` header,
+ * resolves its tier from the `ApiKey` store, and attaches the tier to the
+ * request context. Missing or invalid keys are rejected with 401.
+ *
+ * Callers without a key are not handled here — routes that allow anonymous
+ * access should treat an absent tier as `anonymous`, whose limits match the
+ * existing anonymous limits.
+ */
+@Injectable()
+export class ApiKeyGuard implements CanActivate {
+  constructor(private readonly apiKeys: ApiKeyStore) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const request = context.switchToHttp().getRequest<ApiKeyRequest>();
+    const provided = request.headers['x-api-key'];
+    if (typeof provided !== 'string' || provided.length === 0) {
+      throw new UnauthorizedException('x-api-key header is required');
+    }
+
+    const keyHash = createHash('sha256').update(provided).digest('hex');
+    const record = await this.apiKeys.findByHash(keyHash);
+    if (!record || record.revokedAt) {
+      throw new UnauthorizedException('invalid API key');
+    }
+
+    request.apiKeyTier = record.tier;
+    request.apiKeyId = record.id;
+    return true;
+  }
+}
+
+/**
+ * Resolves the effective rate limit for a request based on its attached API
+ * key tier, falling back to the anonymous tier (identical to today's limits)
+ * when no key was presented.
+ */
+export function resolveRateLimit(tier?: ApiKeyTier): ApiKeyRateLimit {
+  return DEFAULT_TIER_RATE_LIMITS[tier ?? 'anonymous'];
+}

@@ -98,8 +98,13 @@ describe('AdminController.network — XLM balance fields and low-balance warning
     });
     await controller.network();
     expect(loggerWarnSpy).toHaveBeenCalledTimes(1);
-    const [, message] = loggerWarnSpy.mock.calls[0];
+    const [message, fields] = loggerWarnSpy.mock.calls[0];
     expect(message).toMatch(/oracle/i);
+    expect(fields).toEqual({
+      oraclePublicKey: 'GORACLE',
+      oracleBalanceStroops: '50000000',
+      minBalanceStroops: '100000000',
+    });
   });
 
   it('logs a warning when deployer balance is below threshold', async () => {
@@ -109,8 +114,13 @@ describe('AdminController.network — XLM balance fields and low-balance warning
     });
     await controller.network();
     expect(loggerWarnSpy).toHaveBeenCalledTimes(1);
-    const [, message] = loggerWarnSpy.mock.calls[0];
+    const [message, fields] = loggerWarnSpy.mock.calls[0];
     expect(message).toMatch(/deployer/i);
+    expect(fields).toEqual({
+      deployerPublicKey: 'GDEPLOYER',
+      deployerBalanceStroops: '10000000',
+      minBalanceStroops: '100000000',
+    });
   });
 
   it('logs two warnings when both balances are low', async () => {
@@ -149,5 +159,19 @@ describe('AdminController.network — XLM balance fields and low-balance warning
     });
     await controller.network();
     expect(loggerWarnSpy).not.toHaveBeenCalled();
+  });
+
+  it('passes the message first and fields second to logger.warn (issue #316)', async () => {
+    const { controller, loggerWarnSpy } = makeController({
+      oracleBalance: 50_000_000n,
+      deployerBalance: 10_000_000n,
+    });
+    await controller.network();
+    expect(loggerWarnSpy).toHaveBeenCalledTimes(2);
+    for (const [message, fields] of loggerWarnSpy.mock.calls) {
+      expect(typeof message).toBe('string');
+      expect(message).not.toBe('[object Object]');
+      expect(fields).toEqual(expect.any(Object));
+    }
   });
 });
