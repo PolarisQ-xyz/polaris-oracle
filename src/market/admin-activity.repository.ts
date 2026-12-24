@@ -95,6 +95,7 @@ export class AdminActivityRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_created_at ON wallet_actions(created_at);
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_wallet_address ON wallet_actions(wallet_address);
+      CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function);
 
       CREATE TABLE IF NOT EXISTS vault_flows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

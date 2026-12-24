@@ -51,10 +51,19 @@ export class OddsSnapshotService implements OnModuleInit, OnModuleDestroy {
     const open = this.markets.list().filter((m) => m.status === 'watching' || m.status === 'pending');
     for (const m of open) {
       try {
-        const { yesBps, noBps } = await this.stellar.getPrice(c.contractId);
-        this.snapshots.record(c.contractId, yesBps, noBps);
+        const { yesBps, noBps } = await this.stellar.getPrice(m.contractId);
+        this.snapshots.record(m.contractId, yesBps, noBps);
       } catch (err) {
-        this.logger.warn(`odds snapshot failed for ${c.contractId}: ${(err as Error).message}`);
+        this.logger.warn(`odds snapshot failed for ${m.contractId}: ${(err as Error).message}`);
+      }
+    }
+    const watching = this.perpetuals.list().filter((p) => p.status === 'watching');
+    for (const p of watching) {
+      try {
+        const { yesBps, noBps } = await this.stellar.getPerpetualPrice(p.contractId);
+        this.snapshots.record(p.contractId, yesBps, noBps);
+      } catch (err) {
+        this.logger.warn(`odds snapshot failed for ${p.contractId}: ${(err as Error).message}`);
       }
     }
     this.snapshots.pruneOlderThan(Date.now() - PRUNE_WINDOW_MS);

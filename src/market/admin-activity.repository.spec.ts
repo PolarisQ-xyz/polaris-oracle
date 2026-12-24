@@ -188,4 +188,39 @@ describe('AdminActivityRepository', () => {
       expect(repo.countSettlementChecksByOutcome()).toEqual({ ok: 1, skipped: 1, failed: 0 });
     });
   });
+
+  describe('admin_actions', () => {
+    it('round-trips a recorded admin action', () => {
+      const repo = new AdminActivityRepository(openDatabase(':memory:'));
+      repo.recordAdminAction({
+        action: 'settle',
+        targetContractId: 'CM1',
+        params: { outcome: 'yes' },
+        result: 'ok',
+        ip: '127.0.0.1',
+      });
+
+      const rows = repo.getRecentAdminActions(10);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        action: 'settle',
+        target_contract_id: 'CM1',
+        params_json: JSON.stringify({ outcome: 'yes' }),
+        result: 'ok',
+        ip: '127.0.0.1',
+      });
+      expect(typeof rows[0].created_at).toBe('number');
+    });
+
+    it('stores nulls for optional fields and returns newest first', () => {
+      const repo = new AdminActivityRepository(openDatabase(':memory:'));
+      repo.recordAdminAction({ action: 'create', targetContractId: undefined, params: undefined, result: undefined, ip: undefined });
+      repo.recordAdminAction({ action: 'cancel', targetContractId: 'CM2', params: undefined, result: 'cancelled', ip: undefined });
+
+      const rows = repo.getRecentAdminActions(10);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ action: 'cancel', target_contract_id: 'CM2', params_json: null, result: 'cancelled', ip: null });
+      expect(rows[1]).toMatchObject({ action: 'create', target_contract_id: null, params_json: null, result: null, ip: null });
+    });
+  });
 });
