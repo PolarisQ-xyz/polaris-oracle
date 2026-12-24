@@ -95,6 +95,7 @@ export class AdminActivityRepository {
       );
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_created_at ON wallet_actions(created_at);
       CREATE INDEX IF NOT EXISTS idx_wallet_actions_wallet_address ON wallet_actions(wallet_address);
+      CREATE INDEX IF NOT EXISTS idx_wallet_actions_function ON wallet_actions(function);
 
       CREATE TABLE IF NOT EXISTS vault_flows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,10 +176,32 @@ export class AdminActivityRepository {
       });
   }
 
-  /** Failed vault redemptions (direction 'in') — surfaced on `/admin/treasury` so an operator can retry them. */
+  /**
+   * Failed vault redemptions (direction 'in') — surfaced on `/admin/treasury` so an operator can retry them.
+   * Excludes failures that were later resolved by a successful retry for the same market, and returns only the
+   * most recent failure per unresolved market.
+   */
   getFailedVaultRedemptions(): VaultFlowRow[] {
     return this.db
-      .prepare(`SELECT * FROM vault_flows WHERE direction = 'in' AND status = 'failed' ORDER BY created_at DESC`)
+      .prepare(
+        `SELECT f.* FROM vault_flows f
+         WHERE f.direction = 'in' AND f.status = 'failed'
+           AND NOT EXISTS (
+             SELECT 1 FROM vault_flows ok
+             WHERE ok.market_contract_id = f.market_contract_id
+               AND ok.direction = 'in'
+               AND ok.status = 'ok'
+               AND ok.created_at > f.created_at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM vault_flows newer
+             WHERE newer.market_contract_id = f.market_contract_id
+               AND newer.direction = 'in'
+               AND newer.status = 'failed'
+               AND (newer.created_at > f.created_at OR (newer.created_at = f.created_at AND newer.id > f.id))
+           )
+         ORDER BY f.created_at DESC`,
+      )
       .all() as VaultFlowRow[];
   }
 

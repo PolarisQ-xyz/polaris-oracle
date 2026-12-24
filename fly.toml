@@ -18,6 +18,7 @@ primary_region = 'iad'
 
 [env]
   NODE_ENV = 'production'
+  PORT = '3001'
 
 [[mounts]]
   source = 'polaris_oracle_data'
