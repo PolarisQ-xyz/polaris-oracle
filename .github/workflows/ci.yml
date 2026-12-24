@@ -14,6 +14,8 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Check lockfile is in sync with package.json
+        run: npm install --package-lock-only --ignore-scripts && git diff --exit-code package-lock.json
       - run: npm ci
       - run: npm run lint
       - run: npm test
