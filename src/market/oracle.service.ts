@@ -43,8 +43,12 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
   private client: PythLazerClient | undefined;
   private nextSubscriptionId = 1;
   private available = false;
+  private configured = false;
   private lastStateChangeAt: Date | undefined;
   private lastUpdateReceivedAt: Date | undefined;
+  private destroyed = false;
+  private retryTimer?: NodeJS.Timeout;
+  private retryDelayMs = RETRY_INITIAL_MS;
 
   constructor(private readonly config: ConfigService) {}
 
@@ -60,7 +64,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
     lastUpdateReceivedAt: string | null;
   } {
     return {
-      configured: this.client !== undefined || !this.isAvailable,
+      configured: this.configured,
       available: this.available,
       lastStateChangeAt: this.lastStateChangeAt?.toISOString() ?? null,
       lastUpdateReceivedAt: this.lastUpdateReceivedAt?.toISOString() ?? null,
@@ -74,6 +78,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     const token = this.config.get<string>('pythLazerToken');
+    this.configured = !!token;
     if (!token) {
       this.logger.warn('PYTH_LAZER_TOKEN not set — settlement will use settle_via_reflector (Reflector-only, no Lazer payload) instead');
       return;
@@ -104,9 +109,11 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
         this.setAvailable(true);
       });
       this.setAvailable(true);
+      this.retryDelayMs = RETRY_INITIAL_MS;
     } catch (err) {
       this.logger.error(`failed to connect to Pyth Lazer: ${(err as Error).message}`);
       this.setAvailable(false);
+      this.scheduleRetry(token);
     }
   }
 
@@ -116,6 +123,7 @@ export class OracleService implements OnModuleInit, OnModuleDestroy {
       this.retryDelayMs = Math.min(this.retryDelayMs * 2, RETRY_MAX_MS);
       void this.connect(token);
     }, this.retryDelayMs);
+    this.retryTimer.unref();
   }
 
   onModuleDestroy(): void {

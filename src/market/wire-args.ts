@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { contract as StellarContract, type xdr } from '@stellar/stellar-sdk';
+import { isValidStellarAddress } from '../common/stellar-address';
 import { SPONSORABLE_FUNCTIONS, type SponsorableFunction } from './sponsorable-functions';
 
 const SIGNED_INT_RE = /^-?\d+$/;
@@ -7,6 +8,33 @@ const UNSIGNED_INT_RE = /^\d+$/;
 const HEX_RE = /^([0-9a-fA-F]{2})*$/;
 
 const UNSIGNED_INT_TYPES = new Set(['scSpecTypeU128', 'scSpecTypeU64']);
+
+/**
+ * Fallback variant names for the `Prediction` UDT enum, used when the spec
+ * doesn't expose the entry (or its union cases) — matches the compiled
+ * `polaris_market.wasm` spec, whose only two cases are `Yes` and `No`.
+ */
+const PREDICTION_FALLBACK_CASES = ['Yes', 'No'];
+
+/**
+ * Reads the valid variant names for the `Prediction` UDT enum from the spec,
+ * falling back to the hardcoded `Yes`/`No` pair if the entry or its union
+ * cases can't be read.
+ */
+function predictionCaseNames(spec: StellarContract.Spec): string[] {
+  try {
+    const entry = spec.findEntry('Prediction');
+    const cases = entry?.switch().name === 'scSpecEntryUdtEnumV0'
+      ? entry.udtEnumV0().cases().map((c) => c.name().toString())
+      : [];
+    if (cases.length > 0) {
+      return cases;
+    }
+  } catch {
+    // Fall through to the hardcoded cases below.
+  }
+  return PREDICTION_FALLBACK_CASES;
+}
 
 /**
  * JSON-transportable argument values from an HTTP request body: plain
@@ -112,12 +140,23 @@ export function coerceWireArgs(
     }
   }
 
+  const authParam = AUTH_ADDRESS_PARAM[functionName];
+
   for (const input of func.inputs()) {
     const name = input.name().toString();
     if (!(name in wireArgs)) {
-      continue;
+      // The authorizing address is injected by `buildSponsoredCallArgs`, so
+      // it's the only input allowed to be absent here; every other spec
+      // input is required.
+      if (name === authParam) {
+        continue;
+      }
+      throw new BadRequestException(`missing required arg: ${name}`);
     }
     const raw = wireArgs[name];
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new BadRequestException(`${name} must be a string or number`);
+    }
     const typeName = input.type().switch().name as string;
 
     switch (typeName) {
@@ -140,10 +179,20 @@ export function coerceWireArgs(
         }
         out[name] = Buffer.from(raw, 'hex');
         break;
+      case 'scSpecTypeAddress':
+        if (typeof raw !== 'string' || !isValidStellarAddress(raw)) {
+          throw new BadRequestException(`${name} must be a valid Stellar address`);
+        }
+        out[name] = raw;
+        break;
       case 'scSpecTypeUdt': {
         const udtName = input.type().udt().name().toString();
         if (udtName === 'Prediction') {
-          out[name] = { tag: raw as string, values: undefined };
+          const allowed = predictionCaseNames(spec);
+          if (typeof raw !== 'string' || !allowed.includes(raw)) {
+            throw new BadRequestException(`${name} must be one of ${allowed.join(', ')}`);
+          }
+          out[name] = { tag: raw, values: undefined };
         } else {
           out[name] = raw;
         }
