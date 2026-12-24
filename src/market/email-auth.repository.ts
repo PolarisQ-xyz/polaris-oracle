@@ -246,4 +246,11 @@ export class EmailAuthRepository implements OnModuleInit, OnModuleDestroy {
         .get(this.resolveEmail(email), since) as { n: number }
     ).n;
   }
+
+  /** Returns the audit rows for `email`'s key exports, newest first — used by tests and admin views to verify export history. */
+  getKeyExports(email: string): Array<{ id: number; email: string; created_at: number }> {
+    return this.db
+      .prepare('SELECT id, email, created_at FROM email_key_exports WHERE email = ? ORDER BY created_at DESC, id DESC')
+      .all(email) as Array<{ id: number; email: string; created_at: number }>;
+  }
 }
