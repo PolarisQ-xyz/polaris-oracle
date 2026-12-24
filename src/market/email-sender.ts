@@ -30,8 +30,9 @@ export class ConsoleEmailSender implements EmailSender {
  * Real delivery via Resend's HTTP API (https://resend.com) — chosen over a
  * full SDK dependency since the entire integration is one POST. Needs
  * `RESEND_API_KEY` and a verified sending domain in a real deployment;
- * until then this class exists but is never selected (see
- * `EMAIL_SENDER_PROVIDER` in `market.module.ts`).
+ * `configuration.ts` validates `EMAIL_PROVIDER` and requires
+ * `RESEND_API_KEY` at boot, so this class is only ever selected when both
+ * are present (see `EMAIL_SENDER` in `market.module.ts`).
  */
 @Injectable()
 export class ResendEmailSender implements EmailSender {
@@ -43,6 +44,8 @@ export class ResendEmailSender implements EmailSender {
     const apiKey = this.config.get<string>('resendApiKey');
     const from = this.config.get<string>('emailFrom')!;
     if (!apiKey) {
+      // Defensive guard: boot-time validation in configuration.ts should
+      // already have rejected this configuration.
       throw new Error('RESEND_API_KEY is required when EMAIL_PROVIDER=resend');
     }
     const res = await fetch('https://api.resend.com/emails', {

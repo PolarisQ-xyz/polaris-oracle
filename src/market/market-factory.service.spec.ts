@@ -231,3 +231,92 @@ describe('MarketFactoryService — run()', () => {
     expect(stellar.redeemFromMarket).toHaveBeenCalledTimes(2);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #268 — pause state must persist across restarts
+
+describe('MarketFactoryService — pause persistence', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function makeKvActivity(initial: Record<string, string> = {}) {
+    const store = new Map<string, string>(Object.entries(initial));
+    const activity = {
+      recordVaultFlow: jest.fn(),
+      getKv: jest.fn(async (key: string) => store.get(key) ?? null),
+      setKv: jest.fn(async (key: string, value: string) => {
+        store.set(key, value);
+      }),
+    };
+    return { activity: activity as unknown as AdminActivityRepository, store, raw: activity };
+  }
+
+  it('pause() writes factory_paused=1 and resume() clears it', async () => {
+    const repo = makeRepo([]);
+    const markets = makeMarkets();
+    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
+    const config = makeConfig();
+    const { activity, store } = makeKvActivity();
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), activity);
+
+    await svc.pause();
+    expect(svc.isPaused()).toBe(true);
+    expect(store.get('factory_paused')).toBe('1');
+
+    await svc.resume();
+    expect(svc.isPaused()).toBe(false);
+    expect(store.get('factory_paused')).not.toBe('1');
+  });
+
+  it('a fresh service instance starts paused when factory_paused=1 is persisted', async () => {
+    const repo = makeRepo([]);
+    const markets = makeMarkets();
+    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
+    const config = makeConfig();
+    const { activity } = makeKvActivity({ factory_paused: '1' });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), activity);
+    await svc.onModuleInit();
+
+    expect(svc.isPaused()).toBe(true);
+    // A paused factory must not create markets on boot.
+    expect(stellar.deployMarket).not.toHaveBeenCalled();
+    svc.onModuleDestroy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #269 — deploy-then-watch failures must be re-tracked, not re-deployed
+
+describe('MarketFactoryService — orphan re-tracking', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('re-tracks the same contractId on the next rollFeed when watch() throws once', async () => {
+    const repo = makeRepo([]);
+    const markets = makeMarkets();
+    (markets.watch as jest.Mock).mockRejectedValueOnce(new Error('watch failed'));
+    const stellar = {
+      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CORPHAN', initTxHash: 'INITTX' }),
+    };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+
+    const first = await (svc as any).rollFeed(XLM_ENTRY);
+    expect(first.status).toBe('failed');
+    expect(stellar.deployMarket).toHaveBeenCalledTimes(1);
+
+    const second = await (svc as any).rollFeed(XLM_ENTRY);
+    expect(second.status).toBe('created');
+    expect(stellar.deployMarket).toHaveBeenCalledTimes(1);
+    expect(markets.watch).toHaveBeenLastCalledWith(
+      expect.objectContaining({ contractId: 'CORPHAN', feedId: 100 }),
+    );
+  });
+});
