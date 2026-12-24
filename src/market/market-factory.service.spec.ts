@@ -4,49 +4,209 @@ import { MarketRepository } from './market.repository';
 describe('MarketFactoryService factory_runs retention', () => {
   const DAY_MS = 24 * 60 * 60 * 1000;
 
-  function createService(repo: Partial<MarketRepository>, retentionDays?: number) {
-    const config = {
-      get: jest.fn((key: string) => {
-        if (key === 'MARKET_FACTORY_RETENTION_DAYS') {
-          return retentionDays === undefined ? undefined : String(retentionDays);
-        }
-        return undefined;
+const XLM_ENTRY: FeedCatalogEntry = { feedId: 100, hermesFeedId: '0xaaaa', symbol: 'XLM/USD' };
+const BTC_ENTRY: FeedCatalogEntry = { feedId: 200, hermesFeedId: '0xbbbb', symbol: 'BTC/USD' };
+
+/** Flushes fire-and-forget async chains (`void this.run()`, the 'finalized' listener's `void this.rollFeed(...)`) the same way market.service.spec.ts does. */
+async function flushMicrotasks(iterations = 20): Promise<void> {
+  for (let i = 0; i < iterations; i++) {
+    await Promise.resolve();
+  }
+}
+
+function makeRepo(existing: WatchedMarket[] = []): MarketRepository {
+  return {
+    getByFeedId: jest.fn((feedId: number) => existing.filter((m) => m.feedId === feedId)),
+  } as unknown as MarketRepository;
+}
+
+function makeMarkets(): MarketService {
+  return { watch: jest.fn() } as unknown as MarketService;
+}
+
+function makeActivity(): AdminActivityRepository {
+  return { recordVaultFlow: jest.fn() } as unknown as AdminActivityRepository;
+}
+
+function makeConfig(overrides: Record<string, unknown> = {}): ConfigService {
+  const values: Record<string, unknown> = {
+    feedCatalog: [XLM_ENTRY],
+    vaultContract: 'CVAULT',
+    lazerContract: 'CLAZER',
+    nativeXlmSac: 'CNATIVE',
+    reflectorContract: 'CREFLECTOR',
+    reflectorAsset: 'XLM',
+    reflectorMaxStalenessSecs: '600',
+    reflectorToleranceBps: 150,
+    pythHermesUrl: 'https://hermes.example',
+    marketFactoryIntervalSecs: 21600,
+    marketFactoryExpirySecs: 86400,
+    marketFactoryGracePeriodSecs: 3600,
+    marketFactoryBaseFeeBps: 100,
+    marketFactoryMinFeeBps: 20,
+    marketFactoryInitialLiquidityStroops: '1000000000',
+    ...overrides,
+  };
+  return { get: jest.fn((key: string) => values[key]) } as unknown as ConfigService;
+}
+
+function watchedMarket(overrides: Partial<WatchedMarket> = {}): WatchedMarket {
+  const now = Date.now();
+  return {
+    contractId: 'CEXISTING',
+    strikePriceCents: '1000',
+    expiry: Math.floor(now / 1000) + 3600,
+    gracePeriodSecs: 3600,
+    feedId: 100,
+    status: 'watching',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function mockHermesFetch(priceCents: { price: string; expo: number } | 'error' | 'empty') {
+  global.fetch = jest.fn(async () => {
+    if (priceCents === 'error') {
+      return { ok: false, status: 503 } as Response;
+    }
+    if (priceCents === 'empty') {
+      return { ok: true, json: async () => ({ parsed: [] }) } as unknown as Response;
+    }
+    return {
+      ok: true,
+      json: async () => ({ parsed: [{ price: { price: priceCents.price, expo: priceCents.expo } }] }),
+    } as unknown as Response;
+  }) as unknown as typeof fetch;
+}
+
+describe('MarketFactoryService — run()', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('skips a feed that already has an open market', async () => {
+    const repo = makeRepo([watchedMarket({ feedId: 100, status: 'watching' })]);
+    const markets = makeMarkets();
+    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(result.skipped).toEqual(['XLM/USD']);
+    expect(result.created).toEqual([]);
+    expect(stellar.vaultWithdraw).not.toHaveBeenCalled();
+    expect(stellar.deployMarket).not.toHaveBeenCalled();
+  });
+
+  it('a pending market inside its grace window still blocks its feed from rolling', async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const repo = makeRepo([
+      watchedMarket({
+        contractId: 'CPENDINGINGRACE',
+        feedId: 100,
+        status: 'pending',
+        expiry: nowSecs - 60,
+        gracePeriodSecs: 3600,
+      }),
+    ]);
+    const markets = makeMarkets();
+    const stellar = { vaultWithdraw: jest.fn(), deployMarket: jest.fn() };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(result.skipped).toEqual(['XLM/USD']);
+    expect(result.created).toEqual([]);
+    expect(stellar.deployMarket).not.toHaveBeenCalled();
+  });
+
+  it('a pending market past its grace window does not stop a successor from being created', async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const repo = makeRepo([
+      watchedMarket({
+        contractId: 'CPENDINGSTUCK',
+        feedId: 100,
+        status: 'pending',
+        expiry: nowSecs - 7200,
+        gracePeriodSecs: 3600,
+      }),
+    ]);
+    const markets = makeMarkets();
+    const stellar = {
+      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
+    };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(stellar.deployMarket).toHaveBeenCalled();
+    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '10' }]);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it('creates a market for a feed with no open market, funded from the vault, treasury set to the vault', async () => {
+    const repo = makeRepo([]);
+    const markets = makeMarkets();
+    const stellar = {
+      vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
+    };
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 }); // 0.10 USD -> 10 cents
+
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
+
+    expect(stellar.vaultWithdraw).toHaveBeenCalledWith('CVAULT', 1_000_000_000n);
+    expect(stellar.deployMarket).toHaveBeenCalledWith(
+      expect.objectContaining({
+        strikePriceCents: 10n,
+        feedId: 100,
+        treasury: 'CVAULT',
+        collateralAsset: 'CNATIVE',
+        lazerContract: 'CLAZER',
+        initialLiquidityStroops: 1_000_000_000n,
       }),
     };
-    return new MarketFactoryService(repo as MarketRepository, config as any);
-  }
+    const config = makeConfig();
+    mockHermesFetch('error');
 
-  it('prunes factory_runs older than the default 30 day retention at the end of run()', async () => {
-    const repo = {
-      listFeeds: jest.fn().mockResolvedValue([]),
-      pruneFactoryRunsOlderThan: jest.fn().mockResolvedValue(0),
-    };
-    const service = createService(repo);
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
 
-    const before = Date.now();
-    await service.run();
-    const after = Date.now();
-
-    expect(repo.pruneFactoryRunsOlderThan).toHaveBeenCalledTimes(1);
-    const cutoff = repo.pruneFactoryRunsOlderThan.mock.calls[0][0];
-    expect(cutoff).toBeGreaterThanOrEqual(before - 30 * DAY_MS);
-    expect(cutoff).toBeLessThanOrEqual(after - 30 * DAY_MS);
+    expect(stellar.getReflectorPriceCents).toHaveBeenCalledWith('CREFLECTOR', 'XLM');
+    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ strikePriceCents: 19n }));
+    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '19' }]);
+    expect(result.failed).toEqual([]);
   });
 
-  it('uses a configurable retention period when provided', async () => {
-    const repo = {
-      listFeeds: jest.fn().mockResolvedValue([]),
-      pruneFactoryRunsOlderThan: jest.fn().mockResolvedValue(0),
+  it('a vault-withdrawal failure fails that feed loudly and does not deploy an underfunded market', async () => {
+    const repo = makeRepo([]);
+    const markets = makeMarkets();
+    const stellar = {
+      vaultWithdraw: jest.fn().mockRejectedValue(new Error('vault balance too low')),
+      deployMarket: jest.fn(),
     };
-    const service = createService(repo, 7);
+    const config = makeConfig();
+    mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const before = Date.now();
-    await service.run();
-    const after = Date.now();
+    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const result = await svc.run();
 
-    expect(repo.pruneFactoryRunsOlderThan).toHaveBeenCalledTimes(1);
-    const cutoff = repo.pruneFactoryRunsOlderThan.mock.calls[0][0];
-    expect(cutoff).toBeGreaterThanOrEqual(before - 7 * DAY_MS);
-    expect(cutoff).toBeLessThanOrEqual(after - 7 * DAY_MS);
+    expect(stellar.deployMarket).not.toHaveBeenCalled();
+    expect(markets.watch).not.toHaveBeenCalled();
+    expect(result.failed).toEqual([{ symbol: 'XLM/USD', error: 'vault balance too low' }]);
+    expect(result.created).toEqual([]);
   });
-});
+
+  it('a bad Hermes lookup for one feed falls back to Reflector for that feed alone, and does not disturb a feed whose Hermes lookup succeeds', async () => {
+    // Was "...fails that feed independently..." before the Hermes-401
+    // fallback above existed — a bad Hermes lookup no longer f

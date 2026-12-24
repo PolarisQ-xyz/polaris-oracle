@@ -51,3 +51,43 @@ describe('MarketController.price — the "Chg" figure the frontend ticker shows'
     expect(result.yesBpsChange).toBeNull();
   });
 });
+
+describe('MarketController.retryPending — async background retries', () => {
+  it('returns 202 promptly without waiting for slow settles across three pending markets', async () => {
+    const pending = [
+      { id: 'm1', contractId: 'C1', endTime: Date.now() - 1000 },
+      { id: 'm2', contractId: 'C2', endTime: Date.now() - 1000 },
+      { id: 'm3', contractId: 'C3', endTime: Date.now() - 1000 },
+    ];
+    const trySettle = jest.fn(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 200)),
+    );
+    const markets = {
+      listPending: jest.fn().mockResolvedValue(pending),
+      trySettle,
+      tryCancel: jest.fn(),
+      recordRetryError: jest.fn(),
+    } as unknown as MarketService;
+
+    const controller = new MarketController(
+      markets,
+      {} as MarketFactoryService,
+      {} as StellarService,
+      {} as FaucetService,
+      { get: () => undefined } as unknown as ConfigService,
+      {} as OddsSnapshotRepository,
+      { recordAdminAction: jest.fn() } as unknown as import('./admin-activity.repository').AdminActivityRepository,
+    );
+
+    const started = Date.now();
+    const result = await controller.retryPending();
+    const elapsed = Date.now() - started;
+
+    expect(result).toEqual({ queued: ['m1', 'm2', 'm3'] });
+    expect(elapsed).toBeLessThan(100);
+    expect(trySettle).not.toHaveBeenCalled();
+
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(trySettle).toHaveBeenCalledTimes(3);
+  });
+});
