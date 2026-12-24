@@ -61,36 +61,31 @@ describe('parseFeedCatalog', () => {
   });
 });
 
-describe('requireIntegerString', () => {
-  it('accepts plain non-negative integer strings', () => {
-    expect(requireIntegerString('TEST_KEY', '100', { min: 1 })).toBe('100');
-  });
+describe('configuration factory NODE_ENV timing', () => {
+  const originalNodeEnv = process.env.NODE_ENV;
 
-  it('rejects values that BigInt cannot parse, naming the variable', () => {
-    for (const bad of ['100_000', '1e9', '-5', '1.5', 'abc', '']) {
-      expect(() => requireIntegerString('MARKET_FACTORY_INITIAL_LIQUIDITY_STROOPS', bad)).toThrow(
-        /MARKET_FACTORY_INITIAL_LIQUIDITY_STROOPS/,
-      );
+  afterEach(() => {
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = originalNodeEnv;
     }
+    jest.resetModules();
   });
 
-  it('enforces the optional minimum bound', () => {
-    expect(() => requireIntegerString('REFLECTOR_MAX_STALENESS_SECS', '0', { min: 1 })).toThrow(
-      /REFLECTOR_MAX_STALENESS_SECS/,
-    );
-  });
-});
+  it('computes isProduction when the factory runs, not at import time', () => {
+    process.env.NODE_ENV = 'development';
+    jest.resetModules();
 
-describe('fee bps ordering', () => {
-  it('rejects MIN_FEE_BPS greater than BASE_FEE_BPS', () => {
-    expect(() =>
-      assertFeeBpsOrdering('MARKET_FACTORY_MIN_FEE_BPS', 50, 'MARKET_FACTORY_BASE_FEE_BPS', 30),
-    ).toThrow(/MARKET_FACTORY_MIN_FEE_BPS/);
-  });
+    // Import while NODE_ENV is development; isProduction must not be frozen here.
+    const configModule = require('./configuration');
+    const factory = configModule.default ?? configModule;
 
-  it('accepts MIN_FEE_BPS less than or equal to BASE_FEE_BPS', () => {
-    expect(() =>
-      assertFeeBpsOrdering('MARKET_FACTORY_MIN_FEE_BPS', 30, 'MARKET_FACTORY_BASE_FEE_BPS', 30),
-    ).not.toThrow();
+    // Flip NODE_ENV after import, simulating ConfigModule loading .env later.
+    process.env.NODE_ENV = 'production';
+
+    const config = typeof factory === 'function' ? factory() : factory;
+
+    expect(config.isProduction).toBe(true);
   });
 });

@@ -32,9 +32,12 @@ const TRACKED_STATUSES = ['watching', 'pending', 'settled', 'cancelled'] as cons
  * Admin action handlers for Market lifecycle management.
  *
  * - `create`  : Deploys a new market contract and initializes it.
- *               Preconditions: valid market DTO, sufficient vault funds.
- *               Side effects: on-chain contract deployment, vault fund transfer,
- *               and persistent repository entry creation.
+ *               Preconditions: valid market DTO, required config
+ *               (LAZER_CONTRACT, NATIVE_XLM_SAC, REFLECTOR_CONTRACT).
+ *               Side effects: on-chain contract deployment from the deployer
+ *               account (treasury = TREASURY_ADDRESS ?? oracle; the vault is
+ *               not touched here — only the factory funds the vault), and
+ *               persistent repository entry creation.
  *
  * - `validate` : Dry-run of `create` — runs every check
  *                `contracts/market::initialize` would enforce and reports
@@ -45,9 +48,9 @@ const TRACKED_STATUSES = ['watching', 'pending', 'settled', 'cancelled'] as cons
  *                  effect beyond whatever markets the factory decides to deploy.
  *
  * - `settle` : Settles a resolved market against the latest Lazer price.
- *              Preconditions: market must be in `settling` state, Lazer price
- *              available. Side effects: on-chain `settle` call, updates market
- *              status, records settlement check activity.
+ *              Preconditions: Lazer price available. Side effects: on-chain
+ *              `settle` call, updates market status, records settlement check
+ *              activity.
  *
  * - `cancel` : Force‑cancels a market as a liveness backstop. Preconditions:
  *              market not already settled or cancelled. Side effects: on-chain
@@ -55,11 +58,13 @@ const TRACKED_STATUSES = ['watching', 'pending', 'settled', 'cancelled'] as cons
  *
  * - `watch`  : Starts tracking an already‑deployed market contract. Preconditions:
  *              contract address valid and reachable. Side effects: adds market
- *              to the repository, begins state polling.
+ *              to the repository and arms its timers (no polling loop is
+ *              started here).
  *
  * These handlers are guarded by `AdminGuard` and mutate on‑chain state or
  * persistent storage; they therefore require explicit admin authorization.
  */
+@Controller('markets')
 export class MarketController {
   private readonly uptimeSamples: UptimeSample[] = [];
   private readonly priceCheckpoints: Map<string, PriceCheckpoint[]> = new Map();

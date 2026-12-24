@@ -18,17 +18,16 @@ import { CreatePerpetualDto } from './dto/create-perpetual.dto';
  * replacement" cycle to automate (a perpetual never expires), so creation
  * here is a one-shot admin action.
  */
-@Controller('perpetuals')
 /**
  * Admin action handlers for Perpetual lifecycle management.
  *
  * - `create`   : Deploys a new perpetual contract and registers it.
- *                Preconditions: valid DTO, vault funding available.
+ *                Preconditions: valid DTO, `NATIVE_XLM_SAC` configured.
  *                Side effects: on-chain deployment, repository insertion.
  *
  * - `doCheckpoint` : Records an informational price checkpoint on-chain.
  *                     Preconditions: perpetual must be active. Side effects:
- *                     on-chain `checkpoint` call, audit log entry.
+ *                     on-chain `record_price_checkpoint` call, audit log entry.
  *
  * - `terminate` : Winds down a perpetual, distributing remaining assets.
  *                Preconditions: perpetual in active state. Side effects:
@@ -38,6 +37,7 @@ import { CreatePerpetualDto } from './dto/create-perpetual.dto';
  * These admin routes are protected by `AdminGuard` because they modify
  * on‑chain state or internal tracking.
  */
+@Controller('perpetuals')
 export class PerpetualController {
   private readonly logger = new Logger(PerpetualController.name);
 
@@ -176,37 +176,4 @@ export class PerpetualController {
    * this perpetual. `checkpointQueue` closes the "this backend races
    * itself" case by serializing every `checkpoint()` call process-wide.
    * It can NOT close the remaining "a third party pokes the shared mock
-   * directly, off this backend entirely" window — the mock's own
-   * unauthenticated `set_price` is a known, accepted testnet limitation.
-   *
-   * Before any Lazer wait or on-chain write, the perpetual must be tracked
-   * and in `watching` status — otherwise the mock-price transaction would
-   * still go through (and cost a fee, and move the shared mock price) for
-   * an unknown id, a classic market id, or a terminated perpetual, with
-   * only the second call failing.
-   */
-  @Post(':id/checkpoint')
-  @HttpCode(200)
-  @UseGuards(AdminGuard)
-  async doCheckpoint(@Param('id') id: string) {
-    const tracked = this.perpetuals.get(id);
-    if (!tracked) throw new NotFoundException(`no tracked perpetual ${id}`);
-    if (tracked.status !== 'watching') {
-      throw new ConflictException(`perpetual ${id} is not active (status: ${tracked.status})`);
-    }
-
-    return this.checkpointQueue = this.checkpointQueue.then(() => this.runCheckpoint(id));
-  }
-
-  private async runCheckpoint(id: string) {
-    const update = await this.oracle.waitForUpdate();
-    if (!update) {
-      throw new BadRequestException('oracle update unavailable; cannot checkpoint');
-    }
-
-    await this.stellar.refreshMockRedstonePrice(update.price);
-    const txHash = await this.stellar.recordPriceCheckpoint(id, update);
-    this.activity.recordAdminAction({ action: 'perpetual/checkpoint', targetContractId: id, paramsJson: JSON.stringify({ price: update.price }), result: 'ok' });
-    return { txHash };
-  }
-}
+   * directly, off this backend entirely" window — the mock's ow

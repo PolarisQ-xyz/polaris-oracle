@@ -746,5 +746,5 @@ that applies to fund-safety-critical code.
 
 ## Handsoff notes
 
-<!-- handsoff-issue-336 -->
-- #336: dockerfile-entrypoint.spec.ts runs `npm run build` from inside the unit test suite
+<!-- handsoff-issue-346 -->
+- #346: README: route table is missing eight live routes, and the /wallets/balance and deploy-command entries are wrong

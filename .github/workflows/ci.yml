@@ -19,6 +19,6 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
-      - run: npm run build
-      - name: Verify Dockerfile CMD entrypoint exists
-        run: test -f "$(sed -n 's/^CMD \["node", "\(.*\)"\]/\1/p' Dockerfile).js"
+      - run: npm run test:e2e
+      - name: Build Docker image
+        run: docker build -t polaris-oracle:ci .
