@@ -17,6 +17,8 @@ import type { contract } from '@stellar/stellar-sdk';
 import { marketSpec, perpetualSpec } from './contracts';
 import { buildSponsoredCallArgs, type WireArgs } from './wire-args';
 import type { ContractKind } from './dto/prepare-auth.dto';
+import { MarketRepository } from './market.repository';
+import { PerpetualRepository } from './perpetual.repository';
 
 /** `polaris-market`/`polaris-perpetual` share every sponsorable function's
  * name and shape (see `polaris-contracts/README.md`'s "The perpetual
@@ -74,7 +76,11 @@ export class AuthRelayService {
   private readonly keypair: Keypair;
   private readonly networkPassphrase: string;
 
-  constructor(private readonly config: ConfigService) {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly markets: MarketRepository,
+    private readonly perpetuals: PerpetualRepository,
+  ) {
     const secret = this.config.get<string>('oracleSecretKey');
     if (!secret) {
       throw new Error('ORACLE_SECRET_KEY is required to start polaris-oracle');
@@ -85,6 +91,26 @@ export class AuthRelayService {
     this.server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
   }
 
+  /**
+   * Only markets and perpetuals this oracle tracks may be called through the
+   * relay. Without this, `contractId` is whatever the client sends: an email
+   * wallet (signed server-side) could be made to call `transfer` on the
+   * native XLM contract, and the sponsor would pay fees for any contract.
+   * The function-name allowlist alone (`SPONSORABLE_FUNCTIONS`) doesn't help,
+   * because `transfer` is a valid name on token contracts too.
+   */
+  assertSponsorableContract(contractId: string, contractKind?: ContractKind): void {
+    // Either repository counts, regardless of `contractKind`: older frontend
+    // builds don't always send the kind, and a kind/contract mismatch only
+    // makes simulation fail, which is harmless. What matters is that the
+    // contract is one of ours.
+    const tracked = this.markets.getById(contractId) ?? this.perpetuals.getById(contractId);
+    if (!tracked) {
+      this.logger.warn(`refused to relay a call to untracked contract ${contractId} (kind: ${contractKind ?? 'unset'})`);
+      throw new BadRequestException(`${contractId} is not a market or perpetual tracked by this server`);
+    }
+  }
+
   async prepare(
     walletAddress: string,
     contractId: string,
@@ -92,6 +118,7 @@ export class AuthRelayService {
     wireArgs: WireArgs,
     contractKind?: ContractKind,
   ): Promise<PrepareAuthResult> {
+    this.assertSponsorableContract(contractId, contractKind);
     const scArgs = buildSponsoredCallArgs(specFor(contractKind), functionName, walletAddress, wireArgs);
     const op = new Contract(contractId).call(functionName, ...scArgs);
 
@@ -145,6 +172,7 @@ export class AuthRelayService {
     assertion: WebAuthnAssertion,
     contractKind?: ContractKind,
   ): Promise<{ txHash: string; walletAddress: string }> {
+    this.assertSponsorableContract(contractId, contractKind);
     const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
 
     // Read the authorizing address back out of the entry itself rather than
