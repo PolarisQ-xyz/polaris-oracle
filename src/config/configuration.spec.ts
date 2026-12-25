@@ -1,4 +1,8 @@
-import { DEFAULT_FEED_CATALOG, parseFeedCatalog } from './configuration';
+import configuration, {
+  DEFAULT_FEED_CATALOG,
+  parseEmailProvider,
+  parseFeedCatalog,
+} from './configuration';
 
 describe('parseFeedCatalog', () => {
   let warnSpy: jest.SpyInstance;
@@ -54,5 +58,34 @@ describe('parseFeedCatalog', () => {
 
     expect(result).toEqual(DEFAULT_FEED_CATALOG);
     expect(warnSpy).toHaveBeenCalled();
+  });
+});
+
+describe('configuration factory NODE_ENV timing', () => {
+  const originalNodeEnv = process.env.NODE_ENV;
+
+  afterEach(() => {
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
+    jest.resetModules();
+  });
+
+  it('computes isProduction when the factory runs, not at import time', () => {
+    process.env.NODE_ENV = 'development';
+    jest.resetModules();
+
+    // Import while NODE_ENV is development; isProduction must not be frozen here.
+    const configModule = require('./configuration');
+    const factory = configModule.default ?? configModule;
+
+    // Flip NODE_ENV after import, simulating ConfigModule loading .env later.
+    process.env.NODE_ENV = 'production';
+
+    const config = typeof factory === 'function' ? factory() : factory;
+
+    expect(config.isProduction).toBe(true);
   });
 });

@@ -34,7 +34,7 @@ export interface OnChainPerpetual {
   poolNo: string;
   totalSupply: string;
   initialLiquidity: string;
-  /** `0`/`0` until a `record_price_checkpoint` call has ever succeeded — purely informational, see the contract's own doc comment. Not wired to a real oracle yet (`price_oracle` is unconfigured for every perpetual this backend deploys — see `PerpetualFactoryService`), so this stays `0` in practice this round. */
+  /** `0` until a `record_price_checkpoint` call has succeeded — populated by `PerpetualController.checkpoint` (`POST /perpetuals/:id/checkpoint`), and only for perpetuals deployed with `price_oracle` configured (see `PerpetualController.buildPriceOracleParams`). Purely informational, see the contract's own doc comment. */
   lastPriceCents: string;
   lastPriceAt: string;
 }

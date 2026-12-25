@@ -17,6 +17,7 @@ export class EmailAuthError extends Error {}
 interface SessionClaims {
   email: string;
   address: string;
+  sessionVersion: number;
 }
 
 /** Session JWTs are signed and verified with exactly this algorithm, issuer, and audience pinned — without pinning, `jwt.verify` accepts any algorithm/issuer/audience the token itself claims, which is how "alg: none" and cross-service token-confusion attacks happen. */
@@ -95,6 +96,13 @@ export class EmailAuthService {
     if (!row) {
       throw new EmailAuthError('No code was requested for this email, or it already expired. Request a new one.');
     }
+    if (Date.now() > row.expires_at) {
+      // Expiry is checked before attempts so a locked-out row is cleared once
+      // its TTL passes instead of rejecting forever: the lockout is
+      // time-bounded, and the next requestCode issues a fresh attempts=0 row.
+      this.repo.deleteCode(normalized);
+      throw new EmailAuthError('This code expired. Request a new one.');
+    }
     const maxAttempts = this.config.get<number>('emailCodeMaxAttempts')!;
     if (row.attempts >= maxAttempts) {
       // Do NOT delete the row here: deleting it would let a caller simply
@@ -103,22 +111,26 @@ export class EmailAuthService {
       // place until it naturally expires.
       throw new EmailAuthError('Too many incorrect attempts. Request a new code once this one expires.');
     }
-    if (Date.now() > row.expires_at) {
-      this.repo.deleteCode(normalized);
-      throw new EmailAuthError('This code expired. Request a new one.');
-    }
     if (!timingSafeEqual(Buffer.from(hashCode(code)), Buffer.from(row.code_hash))) {
       this.repo.incrementAttempts(normalized);
       throw new EmailAuthError('Incorrect code.');
     }
-    this.repo.deleteCode(normalized);
 
+    // Do NOT consume the code before the wallet exists: `getOrCreateWallet`
+    // makes an on-chain `deployWallet` call on first login, and a transient
+    // RPC failure there would otherwise burn a correctly-typed code and force
+    // the user through a new email plus the resend cooldown. The code is
+    // consumed only once the wallet and session are in place.
     const address = await this.getOrCreateWallet(normalized);
     const sessionToken = this.issueSessionToken(normalized, address);
+    const consumed = this.repo.consumeCode(normalized);
+    if (!consumed) {
+      throw new EmailAuthError('This code has already been used. Request a new one.');
+    }
     return { address, sessionToken };
   }
 
-  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, or absent). */
+  /** Returns the session's `{ email, address }` if `token` is a valid, unexpired session — `null` otherwise (expired, tampered, revoked, or absent). */
   verifySession(token: string | undefined): SessionClaims | null {
     if (!token) return null;
     try {
@@ -127,10 +139,19 @@ export class EmailAuthService {
         issuer: SESSION_JWT_ISSUER,
         audience: SESSION_JWT_AUDIENCE,
       }) as SessionClaims;
-      return { email: claims.email, address: claims.address };
+      const walletRow = this.repo.getWallet(claims.email);
+      if (!walletRow) return null;
+      const currentVersion = walletRow.session_version ?? 0;
+      if (currentVersion !== claims.sessionVersion) return null;
+      return { email: claims.email, address: claims.address, sessionVersion: claims.sessionVersion };
     } catch {
       return null;
     }
+  }
+
+  /** Revokes every existing session for `email` by bumping its session version — tokens minted before the bump fail `verifySession`. */
+  logoutEverywhere(email: string): void {
+    this.repo.bumpSessionVersion(canonicalizeEmail(email));
   }
 
   /** Signs and submits a sponsored contract call on behalf of `email`'s custodial wallet — the email-login equivalent of the frontend's `callAsWallet` + a browser passkey prompt, minus the browser. */
@@ -166,105 +187,6 @@ export class EmailAuthService {
   }
 
   /**
-   * Re-authenticated key export — returns the custodial private key so the
-   * user can import it into a self-custody wallet (issue #183).
-   *
-   * Requires a fresh OTP verification first (the caller must have just
-   * called `verifyCode` and hold a valid session). The key is returned as a
-   * hex-encoded SEC1 DER private key (the same format `generateP256Keypair`
-   * produces) so it can be imported into any secp256r1-capable wallet.
-   *
-   * Rate-limiting: at most 3 exports per hour per email (enforced in the
-   * repository layer). Each export is audit-logged.
-   */
-  exportPrivateKey(email: string): { privateKeyHex: string; walletAddress: string } {
-    const walletRow = this.repo.getWallet(email);
-    if (!walletRow) {
-      throw new EmailAuthError('No wallet found for this email — sign in first.');
-    }
-    const recentExports = this.repo.countRecentKeyExports(email);
-    if (recentExports >= 3) {
-      throw new EmailAuthError('Too many key export requests — try again later.');
-    }
-    const privateKey = decryptAtRest(walletRow.encrypted_private_key, this.config.get<string>('emailWalletEncKeyHex')!);
-    this.repo.recordKeyExport(email);
-    return { privateKeyHex: privateKey.toString('hex'), walletAddress: walletRow.address };
-  }
+   * Re-authenticated key export — returns the custodial p
 
-  private async getOrCreateWallet(email: string): Promise<string> {
-    const existing = this.repo.getWallet(email);
-    if (existing) return existing.address;
-
-    const { privateKey, publicKey } = generateP256Keypair();
-    const factoryId = this.config.get<string>('smartWalletFactoryContract');
-    if (!factoryId) {
-      throw new EmailAuthError('Email wallets are not configured on this server yet.');
-    }
-
-    const address = await this.stellar.deployWallet(factoryId, publicKey);
-    const encrypted = encryptAtRest(privateKey, this.config.get<string>('emailWalletEncKeyHex')!);
-    this.repo.saveWallet(email, address, publicKey.toString('hex'), encrypted);
-    this.logger.log(`deployed custodial wallet ${address} for a new email login`);
-
-    // Best-effort: a fresh wallet holds 0 XLM and the market's `buy` pulls
-    // collateral straight from it, so without this every first-time email
-    // login could deploy fine and then fail its very first trade on an
-    // opaque "insufficient balance" simulation error. Never block login on
-    // Friendbot being slow/down — an unfunded wallet is recoverable (retry,
-    // or the manual `/markets/faucet` endpoint); a login that 500s because
-    // a testnet faucet hiccuped is a worse failure mode.
-    if (this.faucet.tryConsume(address)) {
-      try {
-        await this.faucet.fund(address);
-      } catch (err) {
-        this.logger.warn(`faucet funding failed for new email wallet ${address}: ${(err as Error).message}`);
-      }
-    }
-    return address;
-  }
-
-  /**
-   * Signs and returns a JWT session token encoding `{ email, address }`.
-   * TTL is set by config `sessionTtlSecs`; secret by `sessionJwtSecret`.
-   * This token is handed back to the client as a cookie and verified by
-   * `verifySession` on subsequent requests.
-   */
-  private issueSessionToken(email: string, address: string): string {
-    const ttlSecs = this.config.get<number>('sessionTtlSecs')!;
-    return jwt.sign({ email, address } satisfies SessionClaims, this.config.get<string>('sessionJwtSecret')!, {
-      expiresIn: ttlSecs,
-      algorithm: SESSION_JWT_ALGORITHM,
-      issuer: SESSION_JWT_ISSUER,
-      audience: SESSION_JWT_AUDIENCE,
-    });
-  }
-}
-
-function hashCode(code: string): string {
-  return createHash('sha256').update(code).digest('hex');
-}
-
-/**
- * Collapses the login-identity variants most inboxes treat as the same
- * mailbox but a naive `trim().toLowerCase()` does not: plus-addressing
- * (`user+tag@gmail.com` → `user@gmail.com`) and, for the handful of
- * providers that ignore dots in the local part (gmail.com,
- * googlemail.com), dot variants (`u.s.er@gmail.com` → `user@gmail.com`).
- * Without this, one real inbox can mint an unbounded number of distinct
- * `normalized` keys — and thus unbounded faucet-funded custodial wallets —
- * by varying the plus-tag or dot placement while every code email still
- * lands in the same mailbox.
- */
-function canonicalizeEmail(email: string): string {
-  const lower = email.trim().toLowerCase();
-  const at = lower.lastIndexOf('@');
-  if (at === -1) return lower;
-  let local = lower.slice(0, at);
-  const domain = lower.slice(at + 1);
-  const plusIdx = local.indexOf('+');
-  if (plusIdx !== -1) local = local.slice(0, plusIdx);
-  if (domain === 'gmail.com' || domain === 'googlemail.com') {
-    local = local.replace(/\./g, '');
-  }
-  return `${local}@${domain}`;
-}
+/* … truncated 4597 chars — edit only what you need near the top … */
