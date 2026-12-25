@@ -301,12 +301,30 @@ export class AdminController {
    * `limit` (capped via `parseLimit`) and accept a `before` created_at
    * cursor so the dashboard can page through without loading every row.
    */
-  @Get('wallets')
-  wallets(@Query('limit') limit?: string, @Query('before') before?: string) {
-    const parsedLimit = parseLimit(limit);
-    const cursor = before && before.trim() ? before.trim() : undefined;
-    const distinctAddresses = this.activity.getDistinctWalletAddresses(parsedLimit, cursor);
-    const emailWallets = this.emailWallets.getWalletSummaries(parsedLimit, cursor);
+  @Get('network')
+  async network() {
+    const minBalanceStroops =
+      BigInt(this.config.get<string>('oracleMinBalanceStroops') ?? DEFAULT_ORACLE_MIN_BALANCE_STROOPS);
+
+    const [health, oracleBalanceStroops, deployerBalanceStroops] = await Promise.all([
+      this.stellar.getNetworkHealth(),
+      this.stellar.getAccountXlmBalanceStroops(this.stellar.oraclePublicKey),
+      this.stellar.getAccountXlmBalanceStroops(this.stellar.deployerPublicKey),
+    ]);
+
+    if (oracleBalanceStroops !== null && oracleBalanceStroops < minBalanceStroops) {
+      this.logger.warn(
+        'Oracle hot-wallet XLM balance is below the minimum threshold — trades and settlement will fail when it drains',
+        { oraclePublicKey: this.stellar.oraclePublicKey, oracleBalanceStroops: oracleBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
+      );
+    }
+    if (deployerBalanceStroops !== null && deployerBalanceStroops < minBalanceStroops) {
+      this.logger.warn(
+        'Deployer hot-wallet XLM balance is below the minimum threshold',
+        { deployerPublicKey: this.stellar.deployerPublicKey, deployerBalanceStroops: deployerBalanceStroops.toString(), minBalanceStroops: minBalanceStroops.toString() },
+      );
+    }
+
     return {
       distinctAddresses,
       emailWallets: emailWallets.map((w) => ({
