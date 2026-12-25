@@ -20,8 +20,8 @@ import { RequestEmailCodeDto } from './dto/request-email-code.dto';
 import { VerifyEmailCodeDto } from './dto/verify-email-code.dto';
 import { EmailTradeDto } from './dto/email-trade.dto';
 import { messageOf } from './email-auth.message';
+import { SESSION_COOKIE } from '../csrf-guard';
 
-const SESSION_COOKIE = 'polaris_session';
 
 /**
  * The email-login counterpart to `WalletController`'s passkey endpoints —

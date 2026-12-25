@@ -15,6 +15,16 @@ class TradeDto {
 
 let calls = 0;
 
+@Controller('wallet')
+class FakeWalletController {
+  @Post('submit')
+  @HttpCode(200)
+  submit() {
+    calls += 1;
+    return { ok: true };
+  }
+}
+
 @Controller('auth/email')
 class FakeEmailController {
   @Post('trade')
@@ -26,6 +36,13 @@ class FakeEmailController {
   @Post('logout')
   @HttpCode(200)
   logout() {
+    calls += 1;
+    return { ok: true };
+  }
+
+  @Post('verify')
+  @HttpCode(200)
+  verify() {
     calls += 1;
     return { ok: true };
   }
@@ -47,7 +64,7 @@ describe('createCsrfGuard', () => {
   let base: string;
 
   beforeAll(async () => {
-    const mod = await Test.createTestingModule({ controllers: [FakeEmailController] }).compile();
+    const mod = await Test.createTestingModule({ controllers: [FakeEmailController, FakeWalletController] }).compile();
     app = mod.createNestApplication({ logger: false });
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true }));
     app.enableCors({ origin: [ALLOWED], credentials: true });
@@ -133,15 +150,51 @@ describe('createCsrfGuard', () => {
     expect(calls).toBe(1);
   });
 
-  it('does not touch requests without the session cookie (passkey relay, admin API key, scripts)', async () => {
-    const res = await post('/auth/email/logout', { 'content-type': 'text/plain' });
+  it('does not touch requests without the session cookie outside /auth/email (passkey relay, admin API key, scripts)', async () => {
+    const res = await post('/wallet/submit', { 'content-type': 'text/plain' });
     expect(res.status).toBe(200);
     expect(calls).toBe(1);
   });
 
   it('does not treat a differently named cookie as the session cookie', async () => {
-    const res = await post('/auth/email/logout', { cookie: 'xpolaris_session=1; other=2', origin: EVIL });
+    const res = await post('/wallet/submit', { cookie: 'xpolaris_session=1; other=2', origin: EVIL });
     expect(res.status).toBe(200);
+  });
+
+  it('blocks login CSRF: a cookieless cross-site form POST to /auth/email/verify', async () => {
+    const res = await post(
+      '/auth/email/verify',
+      { origin: EVIL, 'content-type': 'application/x-www-form-urlencoded' },
+      'email=attacker%40x.example&code=123456',
+    );
+    expect(res.status).toBe(403);
+    expect(calls).toBe(0);
+  });
+
+  it('lets the frontend sign in (cookieless JSON POST to /auth/email/verify from the allowed origin)', async () => {
+    const res = await post(
+      '/auth/email/verify',
+      { origin: ALLOWED, 'content-type': 'application/json' },
+      JSON.stringify({ email: 'a@b.example', code: '123456' }),
+    );
+    expect(res.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  it('blocks login CSRF on a case-varied path (Express routes case-insensitively)', async () => {
+    const res = await post(
+      '/AUTH/Email/verify',
+      { origin: EVIL, 'content-type': 'application/x-www-form-urlencoded' },
+      'email=attacker%40x.example&code=123456',
+    );
+    expect(res.status).toBe(403);
+    expect(calls).toBe(0);
+  });
+
+  it('uses the same cookie name the controller sets', async () => {
+    const src = await import('node:fs').then((fs) => fs.readFileSync(`${__dirname}/market/email-auth.controller.ts`, 'utf8'));
+    expect(src).toMatch(/import \{ SESSION_COOKIE \} from '\.\.\/csrf-guard'/);
+    expect(src).not.toMatch(/const SESSION_COOKIE\s*=/);
   });
 
   it('still detects the session cookie among several cookies', async () => {

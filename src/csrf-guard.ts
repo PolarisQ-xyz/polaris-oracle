@@ -20,13 +20,24 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
  *  2. declare `application/json`, which a cross-site page can only send
  *     after a CORS preflight that the allowlist already refuses.
  *
- * Requests without the cookie (passkey relay, admin API-key calls, scripts)
- * are unaffected: there is no ambient credential to forge.
+ * The same rules apply to every write under `/auth/email/`, cookie or not,
+ * because those routes create the session (login CSRF).
+ *
+ * Other requests without the cookie (passkey relay, admin API-key calls,
+ * scripts) are unaffected: there is no ambient credential to forge.
  */
 export function createCsrfGuard(allowedOrigins: readonly string[]) {
   const allowed = new Set(allowedOrigins);
   return function csrfGuard(req: Request, res: Response, next: NextFunction): void {
-    if (SAFE_METHODS.has(req.method.toUpperCase()) || !hasSessionCookie(req.headers.cookie)) {
+    if (SAFE_METHODS.has(req.method.toUpperCase())) {
+      next();
+      return;
+    }
+    // Login routes set the session cookie, so they need the same protection
+    // even when no cookie is present yet: otherwise a cross-site form can
+    // POST the attacker's email+code to /auth/email/verify and sign the
+    // victim into the attacker's wallet (login CSRF).
+    if (!isEmailAuthPath(req.path ?? req.url ?? '') && !hasSessionCookie(req.headers.cookie)) {
       next();
       return;
     }
@@ -42,6 +53,13 @@ export function createCsrfGuard(allowedOrigins: readonly string[]) {
     }
     next();
   };
+}
+
+function isEmailAuthPath(path: string): boolean {
+  // Lowercased: Express routes case-insensitively by default, so
+  // /AUTH/EMAIL/verify reaches the same handler.
+  const p = path.toLowerCase();
+  return p === '/auth/email' || p.startsWith('/auth/email/');
 }
 
 function hasSessionCookie(header: string | undefined): boolean {
