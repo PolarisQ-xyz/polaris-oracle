@@ -3,6 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { resolveCorsOrigins } from './cors-origins';
+import { createCsrfGuard } from './csrf-guard';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -37,6 +38,9 @@ async function bootstrap() {
     origin: origins,
     credentials: true,
   });
+  // CORS hides responses but does not stop a cross-site form POST from
+  // reaching a handler with the session cookie attached; see csrf-guard.ts.
+  app.use(createCsrfGuard(origins));
 
   const port = Number(process.env.PORT ?? 3000);
   // Fly.io's proxy reaches machines over private IPv6 — an IPv4-only bind
