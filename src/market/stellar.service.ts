@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Keypair, rpc } from '@stellar/stellar-sdk';
+import { Contract, Keypair, rpc } from '@stellar/stellar-sdk';
 import { contract as StellarContract } from '@stellar/stellar-sdk';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -562,6 +562,31 @@ export class StellarService {
     const client = this.factoryClient(factoryContractId);
     const sent = await this.send('deploy', factoryContractId, this.keypair, () => client.deploy({ public_key: publicKey }));
     return sent.result.unwrap();
+  }
+
+  /** The deployed wallet for `publicKey`, or `undefined` if it doesn't exist on-chain yet. */
+  async findWallet(factoryContractId: string, publicKey: Buffer): Promise<string | undefined> {
+    const address = await this.resolveWallet(factoryContractId, publicKey);
+    const { entries } = await this.withRpcRetry('getLedgerEntries', address, () =>
+      this.server.getLedgerEntries(new Contract(address).getFootprint()),
+    );
+    return entries.length > 0 ? address : undefined;
+  }
+
+  /**
+   * `deployWallet`, but a repeat for the same key returns the existing
+   * wallet. The factory traps on a second deploy, and a first attempt can
+   * land on-chain while its caller sees a timeout, so a failure is only
+   * real if the wallet still isn't there afterwards.
+   */
+  async ensureWallet(factoryContractId: string, publicKey: Buffer): Promise<string> {
+    try {
+      return await this.deployWallet(factoryContractId, publicKey);
+    } catch (err) {
+      const existing = await this.findWallet(factoryContractId, publicKey).catch(() => undefined);
+      if (existing) return existing;
+      throw err;
+    }
   }
 
   /**

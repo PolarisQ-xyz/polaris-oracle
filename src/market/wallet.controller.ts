@@ -1,23 +1,30 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Get,
   HttpException,
   HttpStatus,
   Logger,
+  NotFoundException,
   Post,
   Query,
   Req,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
+import { StrKey } from '@stellar/stellar-sdk';
+import { clientIp } from '../client-ip';
+import { SlidingWindowLimiter } from '../sliding-window-limiter';
 import { StellarService } from './stellar.service';
 import { AuthRelayService } from './auth-relay.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
 import { AdminActivityRepository, type WalletActionFunction } from './admin-activity.repository';
 import { feeBearingAmount } from './wire-args';
-import { DeployWalletDto } from './dto/deploy-wallet.dto';
+import { CREDENTIAL_ID, DeployWalletDto, PUBLIC_KEY_HEX } from './dto/deploy-wallet.dto';
+import { PasskeyWalletRepository } from './passkey-wallet.repository';
+import { PerpetualRepository } from './perpetual.repository';
 import { PrepareAuthDto } from './dto/prepare-auth.dto';
 import { SubmitAuthDto } from './dto/submit-auth.dto';
 
@@ -29,6 +36,9 @@ import { SubmitAuthDto } from './dto/submit-auth.dto';
 @Controller('wallets')
 export class WalletController {
   private readonly logger = new Logger(WalletController.name);
+  /** `prepare` costs a few RPC reads; `submit` also spends this server's XLM on fees. `deploy` shares prepare's budget for the reads it does before its own, much lower, limit. */
+  private readonly prepareLimiter: SlidingWindowLimiter;
+  private readonly submitLimiter: SlidingWindowLimiter;
 
   constructor(
     private readonly stellar: StellarService,
@@ -36,7 +46,12 @@ export class WalletController {
     private readonly config: ConfigService,
     private readonly deployRateLimiter: WalletDeployRateLimiter,
     private readonly activity: AdminActivityRepository,
-  ) {}
+    private readonly passkeys: PasskeyWalletRepository,
+    private readonly perpetuals: PerpetualRepository,
+  ) {
+    this.prepareLimiter = new SlidingWindowLimiter(config.get<number>('relayPrepareMaxPerMinute')!, 60_000);
+    this.submitLimiter = new SlidingWindowLimiter(config.get<number>('relaySubmitMaxPerMinute')!, 60_000);
+  }
 
   /**
    * The address a passkey with this public key resolves to, whether or not
@@ -47,8 +62,8 @@ export class WalletController {
   @Get('resolve')
   async resolve(@Query('publicKeyHex') publicKeyHex: string) {
     const factoryId = this.config.get<string>('smartWalletFactoryContract');
-    if (!publicKeyHex) {
-      throw new BadRequestException('publicKeyHex query param is required');
+    if (typeof publicKeyHex !== 'string' || !PUBLIC_KEY_HEX.test(publicKeyHex)) {
+      throw new BadRequestException('publicKeyHex query param must be an uncompressed secp256r1 public key in hex');
     }
     if (!factoryId) {
       throw new BadRequestException('SMART_WALLET_FACTORY_CONTRACT must be configured to resolve wallets');
@@ -66,8 +81,8 @@ export class WalletController {
    */
   @Get('balance')
   async balance(@Query('address') address: string) {
-    if (!address) {
-      throw new BadRequestException('address query param is required');
+    if (typeof address !== 'string' || !(StrKey.isValidContract(address) || StrKey.isValidEd25519PublicKey(address))) {
+      throw new BadRequestException('address query param must be a valid Stellar address');
     }
     const nativeXlmSac = this.config.get<string>('nativeXlmSac');
     if (!nativeXlmSac) {
@@ -77,26 +92,70 @@ export class WalletController {
     return { balanceStroops: balanceStroops.toString() };
   }
 
+  /** Finds a wallet from its passkey alone. The caller must verify a fresh assertion against `publicKeyHex` before trusting `address`; see `PasskeyWalletRepository`. */
+  @Get('by-credential')
+  byCredential(@Query('credentialId') credentialId: string) {
+    if (typeof credentialId !== 'string' || !CREDENTIAL_ID.test(credentialId)) {
+      throw new BadRequestException('credentialId query param must be an unpadded base64url WebAuthn credential id');
+    }
+    const row = this.passkeys.get(credentialId);
+    if (!row) throw new NotFoundException('no wallet is known for this passkey');
+    return { address: row.address, publicKeyHex: row.public_key_hex };
+  }
+
+  /** Every market and perpetual this wallet has traded through the relay, so a returning user's positions can be found without browser state. */
+  @Get('activity')
+  walletActivity(@Query('address') address: string) {
+    if (typeof address !== 'string' || !StrKey.isValidContract(address)) {
+      throw new BadRequestException('address query param must be a wallet contract address');
+    }
+    return {
+      contracts: this.activity.getContractsForWallet(address).map((contractId) => ({
+        contractId,
+        contractKind: this.perpetuals.getById(contractId) ? 'perpetual' : 'market',
+      })),
+    };
+  }
+
+  /** Idempotent: a wallet that already exists is returned without deploying or counting against the deploy limit, so retries and existing users recording their `credentialId` are free. */
   @Post('deploy')
   async deploy(@Req() req: Request, @Body() dto: DeployWalletDto) {
-    if (!this.deployRateLimiter.tryConsume(req.ip ?? 'unknown')) {
-      throw new HttpException('wallet deploy rate limit exceeded — try again in an hour', HttpStatus.TOO_MANY_REQUESTS);
-    }
+    const ip = clientIp(req);
+    this.limit(this.prepareLimiter, ip);
     const factoryId = this.config.get<string>('smartWalletFactoryContract');
     if (!factoryId) {
       throw new BadRequestException('SMART_WALLET_FACTORY_CONTRACT must be configured to deploy wallets');
     }
-    const address = await this.stellar.deployWallet(factoryId, Buffer.from(dto.publicKeyHex, 'hex'));
+    const publicKeyHex = dto.publicKeyHex.toLowerCase();
+    const known = dto.credentialId ? this.passkeys.get(dto.credentialId) : undefined;
+    if (known && known.public_key_hex !== publicKeyHex) throw credentialConflict();
+
+    const publicKey = Buffer.from(publicKeyHex, 'hex');
+    // Unreadable is treated as "not there": `ensureWallet` checks again.
+    let address = await this.stellar.findWallet(factoryId, publicKey).catch(() => undefined);
+    if (!address) {
+      if (!this.deployRateLimiter.tryConsume(ip)) {
+        throw new HttpException(
+          'Too many new wallets have been created recently. Please try again in an hour.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      address = await this.stellar.ensureWallet(factoryId, publicKey);
+    }
+    // Can still lose to a concurrent request that bound the credential to another key.
+    if (dto.credentialId && !this.passkeys.save(dto.credentialId, publicKeyHex, address)) throw credentialConflict();
     return { address };
   }
 
   @Post('tx/prepare')
-  async prepare(@Body() dto: PrepareAuthDto) {
+  async prepare(@Req() req: Request, @Body() dto: PrepareAuthDto) {
+    this.limit(this.prepareLimiter, clientIp(req));
     return this.relay.prepare(dto.walletAddress, dto.contractId, dto.function, dto.args, dto.contractKind);
   }
 
   @Post('tx/submit')
-  async submit(@Body() dto: SubmitAuthDto) {
+  async submit(@Req() req: Request, @Body() dto: SubmitAuthDto) {
+    this.limit(this.submitLimiter, clientIp(req));
     const result = await this.relay.submit(
       dto.contractId,
       dto.function,
@@ -119,7 +178,8 @@ export class WalletController {
       const feeBps = ['buy', 'sell'].includes(dto.function)
         ? await (dto.contractKind === 'perpetual'
             ? this.stellar.getPerpetualFee(dto.contractId)
-            : this.stellar.getFee(dto.contractId))
+            : this.stellar.getFee(dto.contractId)
+          ).catch(() => undefined) // the row matters more than its fee: `/wallets/activity` is built from it
         : undefined;
       this.activity.recordWalletAction({
         contractId: dto.contractId,
@@ -135,4 +195,14 @@ export class WalletController {
     }
     return { txHash: result.txHash };
   }
+
+  private limit(limiter: SlidingWindowLimiter, ip: string): void {
+    if (!limiter.tryConsume(ip)) {
+      throw new HttpException('Too many requests. Please wait a minute and try again.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+  }
+}
+
+function credentialConflict(): ConflictException {
+  return new ConflictException('this passkey is already registered to a different wallet key');
 }

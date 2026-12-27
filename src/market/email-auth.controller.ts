@@ -102,7 +102,8 @@ export class EmailAuthController {
       const feeBps = ['buy', 'sell'].includes(dto.function)
         ? await (dto.contractKind === 'perpetual'
             ? this.stellar.getPerpetualFee(dto.contractId)
-            : this.stellar.getFee(dto.contractId))
+            : this.stellar.getFee(dto.contractId)
+          ).catch(() => undefined) // the row matters more than its fee: `/wallets/activity` is built from it
         : undefined;
       this.activity.recordWalletAction({
         contractId: dto.contractId,

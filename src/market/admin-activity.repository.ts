@@ -188,6 +188,17 @@ export class AdminActivityRepository implements OnModuleDestroy {
     );
   }
 
+  /** Contracts this wallet has acted on through this backend, most recent first — what a returning user's portfolio starts from. Shares sent to the wallet by someone else don't show up here. */
+  getContractsForWallet(walletAddress: string, limit = 500): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT contract_id FROM wallet_actions WHERE wallet_address = ? GROUP BY contract_id ORDER BY MAX(created_at) DESC LIMIT ?`,
+        )
+        .all(walletAddress, limit) as { contract_id: string }[]
+    ).map((r) => r.contract_id);
+  }
+
   getRecentVaultFlows(limit: number): VaultFlowRow[] {
     return this.db.prepare(`SELECT * FROM vault_flows ORDER BY created_at DESC LIMIT ?`).all(limit) as VaultFlowRow[];
   }
