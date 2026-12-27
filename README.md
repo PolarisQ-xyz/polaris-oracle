@@ -193,7 +193,7 @@ header.
 | `POST` | `/auth/email/request` | — | Request a login code; 503 if email login is not configured |
 | `POST` | `/auth/email/verify` | — | Verify the code, start a session |
 | `GET` | `/auth/email/me` | session cookie | Current session's identity |
-| `POST` | `/auth/email/trade` | session cookie | Sign + submit a trade with the custodial wallet |
+| `POST` | `/auth/email/trade` | session cookie | Sign + submit a trade with the custodial wallet. Send a new UUID as `requestId` per trade; a repeat never trades twice |
 | `POST` | `/auth/email/logout` | session cookie | End the session |
 
 ### Prices & admin

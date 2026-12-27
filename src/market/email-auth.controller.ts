@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response } from 'express';
-import { EmailAuthService } from './email-auth.service';
+import { EmailAuthService, type EmailTradeResult } from './email-auth.service';
 import { StellarService } from './stellar.service';
 import { AdminActivityRepository, type WalletActionFunction } from './admin-activity.repository';
 import { feeBearingAmount } from './wire-args';
@@ -90,12 +90,20 @@ export class EmailAuthController {
     if (!session) {
       throw new UnauthorizedException('not signed in');
     }
-    let result: { txHash: string; walletAddress: string };
+    let result: EmailTradeResult & { repeated: boolean };
     try {
-      result = await this.emailAuth.signAndSubmitTrade(session.email, dto.contractId, dto.function, dto.args, dto.contractKind);
+      result = await this.emailAuth.trade(
+        session.email,
+        dto.requestId,
+        dto.contractId,
+        dto.function,
+        dto.args,
+        dto.contractKind,
+      );
     } catch (err) {
       throw toHttpException(err);
     }
+    if (result.repeated) return { txHash: result.txHash }; // already logged below by the first request
     // Best-effort admin-dashboard logging — see wallet.controller.ts's
     // `submit` handler for the identical pattern and why a failure here
     // must never affect the real response.

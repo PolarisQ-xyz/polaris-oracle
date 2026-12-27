@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { GatewayTimeoutException, HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
@@ -15,7 +15,15 @@ import type { ContractKind } from './dto/prepare-auth.dto';
 
 const HOUR_MS = 60 * 60 * 1000;
 
+/** How many recent trades keep their result in memory, for a re-sent request to be answered with. */
+const MAX_REMEMBERED_TRADES = 1_000;
+
 export class EmailAuthError extends Error {}
+
+export interface EmailTradeResult {
+  txHash: string;
+  walletAddress: string;
+}
 
 interface SessionClaims {
   email: string;
@@ -41,6 +49,8 @@ export class EmailAuthService {
   private readonly logger = new Logger(EmailAuthService.name);
   private readonly codesPerAddress: SlidingWindowLimiter;
   private readonly codesTotal: SlidingWindowLimiter;
+  private readonly trades: SlidingWindowLimiter;
+  private readonly tradeResults = new Map<string, Promise<EmailTradeResult>>();
   /** Wallet creations under way, so two sign-ins for one new email share a wallet instead of racing to make two. */
   private readonly creating = new Map<string, Promise<string>>();
 
@@ -54,6 +64,7 @@ export class EmailAuthService {
   ) {
     this.codesPerAddress = new SlidingWindowLimiter(config.get<number>('emailCodeMaxPerHourPerAddress')!, HOUR_MS);
     this.codesTotal = new SlidingWindowLimiter(config.get<number>('emailCodeGlobalMaxPerHour')!, HOUR_MS);
+    this.trades = new SlidingWindowLimiter(config.get<number>('relaySubmitMaxPerMinute')!, 60_000);
   }
 
   private assertEnabled(): void {
@@ -143,14 +154,50 @@ export class EmailAuthService {
     }
   }
 
+  /**
+   * Runs a trade at most once per `requestId`. Browsers and proxies can
+   * silently re-send a POST whose connection dropped, and here one request is
+   * a whole trade. A repeat gets the first one's outcome, or a 504 ("may have
+   * gone through") if that was lost to a restart.
+   */
+  async trade(
+    email: string,
+    requestId: string | undefined,
+    contractId: string,
+    functionName: string,
+    args: WireArgs,
+    contractKind?: ContractKind,
+  ): Promise<EmailTradeResult & { repeated: boolean }> {
+    const id = requestId?.toLowerCase();
+    const key = `${email} ${id}`;
+    const earlier = id ? this.tradeResults.get(key) : undefined;
+    if (earlier) return { ...(await earlier), repeated: true };
+
+    if (!this.trades.tryConsume(email)) {
+      throw new HttpException('Too many trades in a short time. Please wait a minute and try again.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (id && !this.repo.claimTradeRequest(email, id)) {
+      throw new GatewayTimeoutException('This trade was already sent and may have gone through. Check your position before trying again.');
+    }
+
+    const result = this.signAndSubmitTrade(email, contractId, functionName, args, contractKind);
+    if (id) {
+      this.tradeResults.set(key, result);
+      if (this.tradeResults.size > MAX_REMEMBERED_TRADES) {
+        this.tradeResults.delete(this.tradeResults.keys().next().value!);
+      }
+    }
+    return { ...(await result), repeated: false };
+  }
+
   /** Signs and submits a sponsored contract call on behalf of `email`'s custodial wallet — the email-login equivalent of the frontend's `callAsWallet` + a browser passkey prompt, minus the browser. */
-  async signAndSubmitTrade(
+  private async signAndSubmitTrade(
     email: string,
     contractId: string,
     functionName: string,
     args: WireArgs,
     contractKind?: ContractKind,
-  ): Promise<{ txHash: string; walletAddress: string }> {
+  ): Promise<EmailTradeResult> {
     const walletRow = this.repo.getWallet(email);
     if (!walletRow) {
       throw new EmailAuthError('No wallet found for this session — sign in again.');

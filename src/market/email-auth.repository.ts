@@ -61,6 +61,12 @@ export class EmailAuthRepository {
         encrypted_private_key TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS email_trade_requests (
+        email TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (email, request_id)
+      );
     `);
   }
 
@@ -95,6 +101,15 @@ export class EmailAuthRepository {
   /** Undoes `saveCode` for a code that never reached the user, unless a newer one has replaced it. */
   deleteCodeIfHash(email: string, codeHash: string): void {
     this.db.prepare('DELETE FROM email_login_codes WHERE email = ? AND code_hash = ?').run(email, codeHash);
+  }
+
+  /** Records a trade request before it runs. False if it was already recorded, even before a restart. */
+  claimTradeRequest(email: string, requestId: string): boolean {
+    return (
+      this.db
+        .prepare('INSERT OR IGNORE INTO email_trade_requests (email, request_id, created_at) VALUES (?, ?, ?)')
+        .run(email, requestId, Date.now()).changes === 1
+    );
   }
 
   getWallet(email: string): EmailWalletRow | undefined {

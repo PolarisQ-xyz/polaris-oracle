@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { EmailAuthService } from './email-auth.service';
 import { EmailAuthRepository } from './email-auth.repository';
 import { ConsoleEmailSender } from './email-sender';
+import { encryptAtRest } from './email-crypto';
+import { generateP256Keypair } from './email-wallet-signer';
 
 // Hand-rolled fakes rather than a Nest TestingModule — mirrors the pattern
 // used elsewhere in this repo (see market.service.spec.ts) for keeping unit
@@ -13,6 +15,7 @@ function config(overrides: Record<string, unknown> = {}): ConfigService {
     emailLoginEnabled: true,
     emailCodeMaxPerHourPerAddress: 5,
     emailCodeGlobalMaxPerHour: 100,
+    relaySubmitMaxPerMinute: 30,
     emailCodeResendCooldownSecs: 60,
     emailCodeTtlSecs: 600,
     emailCodeMaxAttempts: 5,
@@ -232,6 +235,72 @@ describe('EmailAuthService with a real database', () => {
     const results = await Promise.all([1, 2].map(() => status(svc.verifyCode(email, codes[0]))));
     expect(results[0]).toBe(200);
     expect(results[1]).toMatch(/No code was requested/);
+  });
+});
+
+describe('EmailAuthService.trade', () => {
+  const ID = '3f0b8f0e-6a55-4c1e-9d0a-0d1c2b3a4f5e';
+  const OTHER = '3f0b8f0e-6a55-4c1e-9d0a-0d1c2b3a4f5f';
+
+  function setup(overrides: Record<string, unknown> = {}) {
+    const cfg = config({ emailWalletRpId: 'localhost', emailWalletOrigin: 'http://localhost:3000', ...overrides });
+    const repo = new EmailAuthRepository(':memory:', cfg);
+    const { privateKey, publicKey } = generateP256Keypair();
+    for (const email of ['a@b.c', 'd@e.f']) {
+      repo.savePendingKey(email, publicKey.toString('hex'), encryptAtRest(privateKey, '11'.repeat(32)));
+      repo.completeWallet(email, `CWALLET-${email}`);
+    }
+    let sent = 0;
+    const relay = {
+      prepare: jest.fn().mockResolvedValue({ signaturePayloadHex: '22'.repeat(32), entryXdr: 'x', validUntilLedgerSeq: 1 }),
+      submit: jest.fn(async () => ({ txHash: `tx${++sent}`, walletAddress: 'CWALLET' })),
+    };
+    const make = () => new EmailAuthService(cfg, repo, {} as any, relay as any, {} as any, {} as any);
+    const svc = make();
+    const buy = (id?: string, email = 'a@b.c', on = svc) => on.trade(email, id, 'CMARKET', 'buy', { amount: '1' });
+    return { buy, restart: make, relay };
+  }
+  const status = (p: Promise<unknown>) => p.then(() => 200, (e) => e.getStatus?.());
+
+  it('a request re-sent while the first is running, or after it, trades once and gets the same answer', async () => {
+    const { buy, relay } = setup();
+    const [a, b] = await Promise.all([buy(ID), buy(ID.toUpperCase())]);
+    const c = await buy(ID);
+    expect(relay.submit).toHaveBeenCalledTimes(1);
+    expect([a, b, c].map((r) => [r.txHash, r.repeated])).toEqual([['tx1', false], ['tx1', true], ['tx1', true]]);
+  });
+
+  it('new ids, other users and callers without an id all trade', async () => {
+    const { buy, relay } = setup();
+    await buy(ID);
+    await buy(OTHER);
+    await buy(ID, 'd@e.f');
+    await buy();
+    await buy();
+    expect(relay.submit).toHaveBeenCalledTimes(5);
+  });
+
+  it('a repeat of a failed trade fails the same way and is not sent again', async () => {
+    const { buy, relay } = setup();
+    relay.submit.mockRejectedValue(new Error('boom'));
+    await expect(buy(ID)).rejects.toThrow('boom');
+    await expect(buy(ID)).rejects.toThrow('boom');
+    expect(relay.submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('after a restart a repeat answers 504 instead of trading', async () => {
+    const { buy, restart, relay } = setup();
+    await buy(ID);
+    expect(await status(buy(ID, 'a@b.c', restart()))).toBe(504);
+    expect(relay.submit).toHaveBeenCalledTimes(1);
+  });
+
+  it('limits trades per user, and repeats do not count', async () => {
+    const { buy } = setup({ relaySubmitMaxPerMinute: 1 });
+    await buy(ID);
+    expect(await status(buy(ID))).toBe(200);
+    expect(await status(buy(OTHER))).toBe(429);
+    expect(await status(buy(OTHER, 'd@e.f'))).toBe(200);
   });
 });
 
