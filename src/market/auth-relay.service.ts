@@ -128,15 +128,7 @@ export class AuthRelayService {
     const scArgs = buildSponsoredCallArgs(specFor(contractKind), functionName, walletAddress, wireArgs);
     const op = new Contract(contractId).call(functionName, ...scArgs);
 
-    const sourceAccount = await this.server.getAccount(this.keypair.publicKey());
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(op)
-      .setTimeout(120)
-      .build();
-
+    const tx = await this.buildTx(op, 120);
     const sim = await this.server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
       throw this.simulationFailure(sim, contractId, functionName, walletAddress);
@@ -208,9 +200,17 @@ export class AuthRelayService {
     const op = new Contract(contractId).call(functionName, ...scArgs);
     op.body().invokeHostFunctionOp().auth([signedEntry]);
 
+    // Simulated before queueing, so a bad signature or a trade that can't
+    // succeed never takes a turn from anyone else.
+    const sim = await this.server.simulateTransaction(await this.buildTx(op, 60));
+    if (rpc.Api.isSimulationError(sim)) {
+      throw this.simulationFailure(sim, contractId, functionName, walletAddress);
+    }
+
     // The sponsor account also settles markets, moves vault money and pays
     // for every other user's trade; see `withSourceAccount`.
-    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op, contractId, functionName, walletAddress), {
+    const label = `${functionName} on ${contractId}`;
+    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op, sim, label), {
       maxWaitMs: SPONSOR_MAX_WAIT_MS,
     }).catch((err: unknown) => {
       if (err instanceof SourceAccountBusyError) {
@@ -221,32 +221,31 @@ export class AuthRelayService {
     return { txHash, walletAddress };
   }
 
-  private async sponsorAndSend(
-    op: xdr.Operation,
-    contractId: string,
-    functionName: string,
-    walletAddress: string,
-  ): Promise<string> {
+  private async buildTx(op: xdr.Operation, timeoutSecs: number) {
     const sourceAccount = await this.server.getAccount(this.keypair.publicKey());
-    let tx = new TransactionBuilder(sourceAccount, {
+    return new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(op)
-      .setTimeout(60)
+      .setTimeout(timeoutSecs)
       .build();
+  }
 
-    const sim = await this.server.simulateTransaction(tx);
-    if (rpc.Api.isSimulationError(sim)) {
-      throw this.simulationFailure(sim, contractId, functionName, walletAddress);
-    }
-    tx = rpc.assembleTransaction(tx, sim).build();
+  private async sponsorAndSend(
+    op: xdr.Operation,
+    sim: rpc.Api.SimulateTransactionSuccessResponse,
+    label: string,
+  ): Promise<string> {
+    // Built here, inside the lock, for a current sequence number. The
+    // simulation doesn't depend on it, so it doesn't need repeating.
+    const tx = rpc.assembleTransaction(await this.buildTx(op, 60), sim).build();
     tx.sign(this.keypair);
 
     const sendRes = await this.server.sendTransaction(tx);
     if (sendRes.status === 'ERROR' || sendRes.status === 'TRY_AGAIN_LATER') {
       this.logger.error(
-        `${functionName} on ${contractId}: network answered ${sendRes.status}: ${JSON.stringify(sendRes.errorResult)}`,
+        `${label}: network answered ${sendRes.status}: ${JSON.stringify(sendRes.errorResult)}`,
       );
       throw new ServiceUnavailableException(NOT_SENT);
     }
@@ -255,14 +254,14 @@ export class AuthRelayService {
     try {
       finalRes = await this.pollTransaction(sendRes.hash);
     } catch (err) {
-      this.logger.error(`${functionName} on ${contractId}: ${(err as Error).message}`);
+      this.logger.error(`${label}: ${(err as Error).message}`);
       // It may still land, so this must not read as a failure to retry.
       throw new GatewayTimeoutException(
         `Your transaction was sent but is not confirmed yet. Check your positions before trying again. (tx ${sendRes.hash})`,
       );
     }
     if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-      this.logger.error(`${functionName} on ${contractId}: transaction ${sendRes.hash} ended as ${finalRes.status}`);
+      this.logger.error(`${label}: transaction ${sendRes.hash} ended as ${finalRes.status}`);
       throw new BadRequestException(
         'Your transaction failed on the network and your funds have not moved. The price may have changed, please try again.',
       );
@@ -285,8 +284,9 @@ export class AuthRelayService {
 
   private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {
     for (let i = 0; i < attempts; i++) {
-      const res = await this.server.getTransaction(txHash);
-      if (res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      // One failed poll says nothing about the transaction, so keep asking.
+      const res = await this.server.getTransaction(txHash).catch(() => undefined);
+      if (res && res.status !== rpc.Api.GetTransactionStatus.NOT_FOUND) {
         return res;
       }
       await new Promise((resolve) => setTimeout(resolve, delayMs));

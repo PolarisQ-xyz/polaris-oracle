@@ -112,15 +112,15 @@ describe('AuthRelayService contract allowlist', () => {
   describe('sending', () => {
     const send = (relay: AuthRelayService) =>
       (relay as unknown as { sponsorAndSend: (...a: unknown[]) => Promise<string> }).sponsorAndSend(
-        new Contract(MARKET_ID).call('redeem'), MARKET_ID, 'redeem', WALLET,
+        new Contract(MARKET_ID).call('redeem'), SIM, 'redeem',
       );
+    const SIM = {
+      _parsed: true, transactionData: new SorobanDataBuilder(), minResourceFee: '1', result: { auth: [], retval: xdr.ScVal.scvVoid() }, latestLedger: 1,
+    };
     function ready(sendStatus: string) {
       const { relay } = makeRelay({ markets: [MARKET_ID] });
       const internals = relay as unknown as { server: Record<string, jest.Mock>; pollTransaction: jest.Mock; logger: { error: () => void } };
       internals.server.getAccount = jest.fn().mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
-      internals.server.simulateTransaction = jest.fn().mockResolvedValue({
-        _parsed: true, transactionData: new SorobanDataBuilder(), minResourceFee: '1', result: { auth: [], retval: xdr.ScVal.scvVoid() }, latestLedger: 1,
-      });
       internals.server.sendTransaction = jest.fn().mockResolvedValue({ status: sendStatus, hash: 'HASH' });
       internals.pollTransaction = jest.fn();
       jest.spyOn(internals.logger, 'error').mockImplementation(() => undefined);
