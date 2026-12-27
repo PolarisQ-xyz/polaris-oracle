@@ -37,12 +37,17 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `STELLAR_RPC_URL` | `https://soroban-testnet.stellar.org` |
 | `STELLAR_NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` |
 | `STELLAR_NETWORK` | `testnet` |
-| `EMAIL_PROVIDER` | `console` (use `resend` for real email delivery) |
+| `EMAIL_PROVIDER` | Unset: email login is off in production. Set `resend` to turn it on (also needs `RESEND_API_KEY`, `EMAIL_WALLET_ENC_KEY`, `SESSION_JWT_SECRET`). |
 | `RESEND_API_KEY` | Required only if `EMAIL_PROVIDER=resend`. |
 | `EMAIL_FROM` | `Polaris <login@polaris.app>` |
 | `SETTLE_ORACLE_TOLERANCE_BPS` | `150` |
 | `SETTLE_FRESHNESS_WINDOW_SECS` | `300` |
-| `WALLET_DEPLOY_MAX_PER_HOUR` | `5` |
+| `WALLET_DEPLOY_MAX_PER_HOUR` | `20`, per client IP |
+| `WALLET_DEPLOY_GLOBAL_MAX_PER_HOUR` | `200`, across everyone |
+| `RELAY_PREPARE_MAX_PER_MINUTE` | `60`, per client IP |
+| `RELAY_SUBMIT_MAX_PER_MINUTE` | `30`, per client IP |
+| `EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS` | `5` |
+| `EMAIL_CODE_GLOBAL_MAX_PER_HOUR` | `100`, across everyone. Keep within the Resend quota. |
 | `FAUCET_MAX_PER_HOUR` | `3` |
 | `FAUCET_AMOUNT_STROOPS` | `5000000000` (500 XLM) |
 
@@ -54,5 +59,48 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
    flyctl deploy
    ```
 4. After deployment, confirm the app is healthy and that admin endpoints require the `ADMIN_API_KEY`.
+
+## Checking the vault after a deploy
+
+Each automatic market takes its seed (100 XLM by default) from the vault, and
+the backend redeems the vault's payout after every market is finalized. The
+first boot after this was added works through the whole backlog.
+
+1. **Is a market open?** `curl https://<app>/health` should show
+   `"openMarkets": 1` or more within a few minutes of boot. If the vault was
+   empty, the backend first redeems just enough finalized markets to fund the
+   next one, then opens it.
+2. **Is the backlog coming back?** The log prints one `vault redeemed 100.00 XLM
+   from C...` line per market and a final `vault sweep recovered ... XLM`. The
+   same numbers are in the admin API:
+   ```bash
+   curl -s -H "x-admin-key: $ADMIN_API_KEY" https://<app>/admin/treasury
+   ```
+   - `recovery.recoveredStroops` and `marketsRedeemed` go up as it works.
+   - `recovery.retrying` lists markets whose redeem failed, with the reason and
+     the next attempt. Delays grow from 5 minutes to 6 hours. A few entries that
+     clear by themselves are normal on public testnet RPC.
+   - `recovery.unusedWithdrawals` is money already withdrawn for a market that
+     has not opened yet. It is reused by the next attempt. An entry that stays
+     for more than about 15 minutes means deploys keep failing: look for
+     `market factory failed` in the log.
+3. **`/health` says `degraded`:** read `reasons`. It still answers 200, so Fly
+   will not restart the machine over it. "Too low to open the next one" while a
+   market is open usually clears when that market is redeemed. If it does not,
+   deposit XLM into the vault with the Stellar CLI (`deposit --from --amount`).
+
+To force a pass, call `POST /markets/factory/run` with the admin key.
+
+## Upgrading an existing deployment
+
+- New tables are created on boot (`vault_redemptions`, `vault_seeds`,
+  `passkey_wallets`, `email_wallet_pending_keys`). No existing table changes, so
+  rolling back to the previous version is safe for the database.
+- If `WALLET_DEPLOY_MAX_PER_HOUR` was set as a secret to the old value of 5,
+  remove it (`fly secrets unset`) to get the new default.
+- Before turning email login on, confirm that `EMAIL_WALLET_ORIGIN` is the
+  origin the wallet factory was initialized with.
+- After a testnet reset every contract is gone. Redeploy them and start with a
+  fresh database file.
 
 Keep this runbook version‑controlled alongside the repository to ensure new contributors have a single source of truth for deployment configuration.

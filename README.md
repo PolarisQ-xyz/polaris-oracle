@@ -128,7 +128,12 @@ flowchart LR
 | `admin.guard.ts` | `x-admin-key` check, constant-time compare, fails closed if unset. |
 | `admin.controller.ts` / `admin-activity.repository.ts` | The admin dashboard's read API and its backing activity log. |
 | `faucet.service.ts` | Rate-limited (3/hour/address) Friendbot funding. |
-| `wallet-deploy-rate-limiter.service.ts` | Same shape as `FaucetService`, keyed by IP — mitigates `POST /wallets/deploy`'s unauthenticated-by-design abuse surface. |
+| `vault.service.ts` / `vault.repository.ts` | Redeems the vault's payout from finalized markets, and keeps each withdrawal on record until a market has used it. |
+| `source-account-lock.ts` | One queue per Stellar source account, since all of its transactions share a sequence number. |
+| `health.service.ts` / `status.controller.ts` | `/health` and `/config/public`. |
+| `passkey-wallet.repository.ts` | Maps a passkey's credential id to its wallet, for recovery on a new browser. |
+| `relay-errors.ts` | Turns failed simulations into messages for users; the raw error goes to the log. |
+| `wallet-deploy-rate-limiter.service.ts` | Limits `POST /wallets/deploy` per client IP and in total. IPs come from `../client-ip.ts`, windows from `../sliding-window-limiter.ts`. |
 | `contracts.ts` | Loads `wasm/*.wasm` and parses each contract's real spec via `contract.Spec.fromWasm`. |
 | `wire-args.ts` | Converts JSON-transportable request args into `xdr.ScVal[]`, injecting the wallet's own address into whichever parameter authorizes each sponsored call. |
 
@@ -175,7 +180,9 @@ header.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/wallets/resolve?publicKeyHex=` | — | The address a passkey would deploy to |
-| `POST` | `/wallets/deploy` | — | Gasless smart-wallet deploy |
+| `GET` | `/wallets/by-credential?credentialId=` | — | Wallet address and public key for a passkey; 404 if unknown. Verify a fresh assertion against the key before trusting the address |
+| `GET` | `/wallets/activity?address=` | — | Contracts this wallet has traded through the relay |
+| `POST` | `/wallets/deploy` | — | Gasless smart-wallet deploy, idempotent. Optional `credentialId` enables recovery; 409 if it belongs to another key |
 | `POST` | `/wallets/tx/prepare` | — | Step 1 of the sponsored-relay: build the auth entry to sign |
 | `POST` | `/wallets/tx/submit` | — | Step 2: submit the passkey-signed entry, sponsored |
 
@@ -183,7 +190,7 @@ header.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `POST` | `/auth/email/request` | — | Request a login code |
+| `POST` | `/auth/email/request` | — | Request a login code; 503 if email login is not configured |
 | `POST` | `/auth/email/verify` | — | Verify the code, start a session |
 | `GET` | `/auth/email/me` | session cookie | Current session's identity |
 | `POST` | `/auth/email/trade` | session cookie | Sign + submit a trade with the custodial wallet |
@@ -193,10 +200,12 @@ header.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
+| `GET` | `/health` | — | `ok` or `degraded` with reasons and the number of open markets. 200 either way |
+| `GET` | `/config/public` | — | Network and whether email login is available |
 | `GET` | `/prices/:feedId` | — | Current Hermes price for a feed |
 | `GET` | `/admin/overview` | admin | Market/perpetual counts by status |
 | `GET` | `/admin/fee-revenue` | admin | Fee revenue, per-market breakdown |
-| `GET` | `/admin/treasury` | admin | Treasury inflows/outflows |
+| `GET` | `/admin/treasury` | admin | Vault balance, withdrawals, and recovery from finalized markets |
 | `GET` | `/admin/wallets` | admin | Wallet activity log |
 | `GET` | `/admin/network` | admin | Contract addresses, wasm hashes |
 | `GET` | `/admin/settlement-checks` | admin | Oracle-corroboration history |
@@ -207,7 +216,7 @@ header.
 cp .env.example .env   # fill in ORACLE_SECRET_KEY, ADMIN_API_KEY at minimum
 npm install
 npm run start:dev      # http://localhost:3001
-npm test                # 131 unit tests
+npm test
 ```
 
 `ORACLE_SECRET_KEY` is the only hard requirement to boot — everything else
@@ -219,7 +228,7 @@ key → every admin route rejects, per `AdminGuard`'s fail-closed design).
 ## Testing
 
 ```sh
-npm test          # jest — 131 unit tests across 27 suites
+npm test          # jest
 npm run lint
 ```
 
@@ -656,9 +665,14 @@ signature is `Result<T, Error>`, `tx.result` is `Ok`/`Err`, not `T` — call
   get a "Chg" figure yet. A follow-up would mirror the same
   service/repository against `PerpetualService`/`PerpetualRepository`.
 - `POST /wallets/deploy` is still unauthenticated by design (self-service
-  onboarding for a fresh passkey, which by definition has no address yet
-  to key a limiter on) — but is now rate-limited per IP, mitigating rather
-  than closing the abuse surface.
+  onboarding for a fresh passkey). It is limited per client IP and by a global
+  hourly cap, so abuse is bounded but can use up the cap for everyone.
+- Passkey wallets created before `credentialId` was stored can't be found by
+  `/wallets/by-credential`. The server never saw their credential ids, so
+  this can't be backfilled from its own data.
+- Every sponsored transaction uses one source account, and Stellar takes one
+  pending transaction per account. Trades therefore go out one at a time, about
+  one per ledger (~5s). More throughput needs several sponsor accounts.
 - No automated CI/regression test covers the auth-relay's live RPC
   round-trip — it has been verified manually against real testnet (see
   [Passkey smart wallets](#passkey-smart-wallets) above) but that
