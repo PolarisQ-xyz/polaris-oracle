@@ -1,7 +1,12 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, HttpException, HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
+import { clientIp } from '../client-ip';
+import { SlidingWindowLimiter } from '../sliding-window-limiter';
+
+const MAX_FAILURES = 10;
+const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 
 /**
  * Gates admin-only routes behind a shared `x-admin-key` header, compared
@@ -16,9 +21,15 @@ import type { Request } from 'express';
  * not "this key is invalid." The admin dashboard's key-entry gate probes
  * this guard to decide whether to show the dashboard or a re-enter-key
  * screen, and needs the semantically correct status code to do that.
+ *
+ * Wrong keys are counted per client IP; past the limit even the right key is
+ * refused (429) until the window moves on, otherwise a guesser could keep
+ * going and still learn when a guess is right.
  */
 @Injectable()
 export class AdminGuard implements CanActivate {
+  private readonly failures = new SlidingWindowLimiter(MAX_FAILURES, FAILURE_WINDOW_MS);
+
   constructor(private readonly config: ConfigService) {}
 
   canActivate(context: ExecutionContext): boolean {
@@ -33,9 +44,15 @@ export class AdminGuard implements CanActivate {
       throw new UnauthorizedException('x-admin-key header is required');
     }
 
+    const ip = clientIp(request);
+    if (this.failures.isExhausted(ip)) {
+      throw new HttpException('Too many failed admin attempts. Try again in 15 minutes.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
     const expectedBuf = Buffer.from(expected);
     const providedBuf = Buffer.from(provided);
     if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
+      this.failures.tryConsume(ip);
       throw new UnauthorizedException('invalid admin key');
     }
     return true;

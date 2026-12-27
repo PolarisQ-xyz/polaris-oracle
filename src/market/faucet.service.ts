@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { SlidingWindowLimiter } from '../sliding-window-limiter';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -12,22 +13,15 @@ const HOUR_MS = 60 * 60 * 1000;
  */
 @Injectable()
 export class FaucetService {
-  private readonly hits = new Map<string, number[]>();
+  private readonly limiter: SlidingWindowLimiter;
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(private readonly config: ConfigService) {
+    this.limiter = new SlidingWindowLimiter(config.get<number>('faucetMaxPerHour')!, HOUR_MS);
+  }
 
   /** Returns true (and records the hit) if `address` is under the limit. */
   tryConsume(address: string): boolean {
-    const max = this.config.get<number>('faucetMaxPerHour')!;
-    const now = Date.now();
-    const recent = (this.hits.get(address) ?? []).filter((t) => now - t < HOUR_MS);
-    if (recent.length >= max) {
-      this.hits.set(address, recent);
-      return false;
-    }
-    recent.push(now);
-    this.hits.set(address, recent);
-    return true;
+    return this.limiter.tryConsume(address);
   }
 
   async fund(address: string): Promise<{ funded: boolean; alreadyExists: boolean }> {

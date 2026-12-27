@@ -24,8 +24,15 @@ export interface AppConfig {
   friendbotUrl: string;
   faucetAmountStroops: string;
   faucetMaxPerHour: number;
-  /** IP-keyed limit on POST /wallets/deploy — mitigates, doesn't close, the known unauthenticated-endpoint gap (see WalletDeployRateLimiter). */
+  /** Limits on POST /wallets/deploy, per client IP and across all of them — see WalletDeployRateLimiter. */
   walletDeployMaxPerHour: number;
+  walletDeployGlobalMaxPerHour: number;
+  /** Per client IP, on POST /wallets/tx/prepare and /wallets/tx/submit. */
+  relayPrepareMaxPerMinute: number;
+  relaySubmitMaxPerMinute: number;
+  /** Login codes, per address and in total. Not per IP: these requests arrive through the frontend's proxy. */
+  emailCodeMaxPerHourPerAddress: number;
+  emailCodeGlobalMaxPerHour: number;
   settleFreshnessWindowSecs: number;
   emailWalletEncKeyHex: string;
   sessionJwtSecret: string;
@@ -137,6 +144,17 @@ function devFallbackSecret(envVar: string, byteLength: number): string {
   return randomBytes(byteLength).toString('hex');
 }
 
+/** A typo here must not become `NaN`, which every `count >= max` check would read as "no limit". */
+function limitFromEnv(envVar: string, fallback: number): number {
+  const raw = process.env[envVar];
+  if (!raw?.trim()) return fallback;
+  const n = Number(raw);
+  if (Number.isInteger(n) && n >= 0) return n;
+  // eslint-disable-next-line no-console
+  console.warn(`[config] ${envVar} must be a whole number, using ${fallback}`);
+  return fallback;
+}
+
 // XLM/USD's real Hermes registry id — confirmed live against
 // `hermes.pyth.network`'s own `/v2/price_feeds?query=XLM` lookup and a real
 // `/v2/updates/price/latest` read (not copied from memory/docs and hoped
@@ -202,8 +220,13 @@ export default (): AppConfig => ({
   marketsDbFile: process.env.MARKETS_DB_FILE ?? './data/markets.db',
   friendbotUrl: process.env.FRIENDBOT_URL ?? 'https://friendbot.stellar.org',
   faucetAmountStroops: process.env.FAUCET_AMOUNT_STROOPS ?? '5000000000', // 500 XLM
-  faucetMaxPerHour: Number(process.env.FAUCET_MAX_PER_HOUR ?? 3),
-  walletDeployMaxPerHour: Number(process.env.WALLET_DEPLOY_MAX_PER_HOUR ?? 5),
+  faucetMaxPerHour: limitFromEnv('FAUCET_MAX_PER_HOUR', 3),
+  walletDeployMaxPerHour: limitFromEnv('WALLET_DEPLOY_MAX_PER_HOUR', 20),
+  walletDeployGlobalMaxPerHour: limitFromEnv('WALLET_DEPLOY_GLOBAL_MAX_PER_HOUR', 200),
+  relayPrepareMaxPerMinute: limitFromEnv('RELAY_PREPARE_MAX_PER_MINUTE', 60),
+  relaySubmitMaxPerMinute: limitFromEnv('RELAY_SUBMIT_MAX_PER_MINUTE', 30),
+  emailCodeMaxPerHourPerAddress: limitFromEnv('EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS', 5),
+  emailCodeGlobalMaxPerHour: limitFromEnv('EMAIL_CODE_GLOBAL_MAX_PER_HOUR', 100),
   settleFreshnessWindowSecs: Number(process.env.SETTLE_FRESHNESS_WINDOW_SECS ?? 300),
   // 32 bytes hex = AES-256-GCM key, encrypting custodial private keys at rest.
   emailWalletEncKeyHex: devFallbackSecret('EMAIL_WALLET_ENC_KEY', 32),

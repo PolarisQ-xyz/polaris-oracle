@@ -4,6 +4,7 @@ import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
 function makeConfig(overrides: Record<string, unknown> = {}) {
   const values: Record<string, unknown> = {
     walletDeployMaxPerHour: 3,
+    walletDeployGlobalMaxPerHour: 100,
     ...overrides,
   };
   return { get: (k: string) => values[k] } as unknown as ConfigService;
@@ -41,5 +42,13 @@ describe('WalletDeployRateLimiter', () => {
     } finally {
       Date.now = realNow;
     }
+  });
+
+  it('caps the total across all IPs, and a blocked IP cannot use up that total', () => {
+    const svc = new WalletDeployRateLimiter(makeConfig({ walletDeployMaxPerHour: 1, walletDeployGlobalMaxPerHour: 2 }));
+    expect(svc.tryConsume('203.0.113.1')).toBe(true);
+    for (let i = 0; i < 10; i++) expect(svc.tryConsume('203.0.113.1')).toBe(false);
+    expect(svc.tryConsume('203.0.113.2')).toBe(true);
+    expect(svc.tryConsume('203.0.113.3')).toBe(false);
   });
 });

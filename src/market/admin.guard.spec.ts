@@ -40,4 +40,32 @@ describe('AdminGuard', () => {
     const guard = new AdminGuard(makeConfig('secret'));
     expect(guard.canActivate(makeContext({ 'x-admin-key': 'secret' }))).toBe(true);
   });
+
+  describe('brute force', () => {
+    const from = (key: string, remoteAddress: string) =>
+      ({
+        switchToHttp: () => ({ getRequest: () => ({ headers: { 'x-admin-key': key }, socket: { remoteAddress } }) }),
+      }) as unknown as ExecutionContext;
+    const statusOf = (fn: () => unknown) => {
+      try {
+        fn();
+        return 200;
+      } catch (err) {
+        return (err as { getStatus(): number }).getStatus();
+      }
+    };
+
+    it('locks out an IP after 10 wrong keys, right key included, without affecting others', () => {
+      const guard = new AdminGuard(makeConfig('secret'));
+      for (let i = 0; i < 10; i++) expect(statusOf(() => guard.canActivate(from('wrong', '203.0.113.1')))).toBe(401);
+      expect(statusOf(() => guard.canActivate(from('wrong', '203.0.113.1')))).toBe(429);
+      expect(statusOf(() => guard.canActivate(from('secret', '203.0.113.1')))).toBe(429);
+      expect(statusOf(() => guard.canActivate(from('secret', '203.0.113.2')))).toBe(200);
+    });
+
+    it('does not count successful calls', () => {
+      const guard = new AdminGuard(makeConfig('secret'));
+      for (let i = 0; i < 50; i++) expect(guard.canActivate(from('secret', '203.0.113.1'))).toBe(true);
+    });
+  });
 });
