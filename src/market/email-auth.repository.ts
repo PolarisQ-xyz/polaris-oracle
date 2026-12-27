@@ -21,6 +21,8 @@ export interface EmailWalletRow {
   created_at: number;
 }
 
+export type PendingKeyRow = Omit<EmailWalletRow, 'address'>;
+
 /**
  * Same SQLite file `MarketRepository` uses (one DB for the whole process,
  * one thing to back up) — `better-sqlite3` supports multiple connections
@@ -49,6 +51,12 @@ export class EmailAuthRepository {
       CREATE TABLE IF NOT EXISTS email_wallets (
         email TEXT PRIMARY KEY,
         address TEXT NOT NULL UNIQUE,
+        public_key_hex TEXT NOT NULL,
+        encrypted_private_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS email_wallet_pending_keys (
+        email TEXT PRIMARY KEY,
         public_key_hex TEXT NOT NULL,
         encrypted_private_key TEXT NOT NULL,
         created_at INTEGER NOT NULL
@@ -84,6 +92,11 @@ export class EmailAuthRepository {
     this.db.prepare('DELETE FROM email_login_codes WHERE email = ?').run(email);
   }
 
+  /** Undoes `saveCode` for a code that never reached the user, unless a newer one has replaced it. */
+  deleteCodeIfHash(email: string, codeHash: string): void {
+    this.db.prepare('DELETE FROM email_login_codes WHERE email = ? AND code_hash = ?').run(email, codeHash);
+  }
+
   getWallet(email: string): EmailWalletRow | undefined {
     return this.db.prepare('SELECT * FROM email_wallets WHERE email = ?').get(email) as
       | EmailWalletRow
@@ -95,12 +108,37 @@ export class EmailAuthRepository {
     return this.db.prepare('SELECT * FROM email_wallets ORDER BY created_at DESC').all() as EmailWalletRow[];
   }
 
-  saveWallet(email: string, address: string, publicKeyHex: string, encryptedPrivateKey: string): void {
+  /**
+   * A key whose wallet isn't confirmed on-chain yet. Saved before the deploy
+   * is sent: the deployed address is derived from this key, so losing it to
+   * a crash in between would strand the wallet and anything funded into it.
+   */
+  getPendingKey(email: string): PendingKeyRow | undefined {
+    return this.db.prepare('SELECT * FROM email_wallet_pending_keys WHERE email = ?').get(email) as
+      | PendingKeyRow
+      | undefined;
+  }
+
+  savePendingKey(email: string, publicKeyHex: string, encryptedPrivateKey: string): void {
     this.db
       .prepare(
-        `INSERT INTO email_wallets (email, address, public_key_hex, encrypted_private_key, created_at)
-         VALUES (@email, @address, @publicKeyHex, @encryptedPrivateKey, @createdAt)`,
+        `INSERT INTO email_wallet_pending_keys (email, public_key_hex, encrypted_private_key, created_at)
+         VALUES (?, ?, ?, ?)`,
       )
-      .run({ email, address, publicKeyHex, encryptedPrivateKey, createdAt: Date.now() });
+      .run(email, publicKeyHex, encryptedPrivateKey, Date.now());
+  }
+
+  /** Turns the pending key into the email's wallet, atomically. */
+  completeWallet(email: string, address: string): void {
+    this.db.transaction(() => {
+      const res = this.db
+        .prepare(
+          `INSERT INTO email_wallets (email, address, public_key_hex, encrypted_private_key, created_at)
+           SELECT email, ?, public_key_hex, encrypted_private_key, ? FROM email_wallet_pending_keys WHERE email = ?`,
+        )
+        .run(address, Date.now(), email);
+      if (res.changes !== 1) throw new Error('no pending key to complete');
+      this.db.prepare('DELETE FROM email_wallet_pending_keys WHERE email = ?').run(email);
+    })();
   }
 }

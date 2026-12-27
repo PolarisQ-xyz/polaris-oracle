@@ -1,5 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { isProduction } from '../config/configuration';
+
+const SEND_TIMEOUT_MS = 10_000;
 
 export interface EmailSender {
   send(to: string, subject: string, textBody: string): Promise<void>;
@@ -9,19 +12,17 @@ export interface EmailSender {
 export const EMAIL_SENDER = Symbol('EMAIL_SENDER');
 
 /**
- * Default sender — no real delivery, just logs the code where an operator
- * (or, for this demo build, the person testing it) can read it. This is
- * what runs whenever `EMAIL_PROVIDER`/`RESEND_API_KEY` aren't configured,
- * which is always true in this sandboxed build since there's no outbound
- * SMTP/API credential available here. Swapping in `ResendEmailSender`
- * below is the entire integration surface for real delivery — nothing else
- * in `EmailAuthService` changes.
+ * Local development sender — no real delivery, just logs the code where the
+ * person testing can read it. Refuses to run in production.
  */
 @Injectable()
 export class ConsoleEmailSender implements EmailSender {
   private readonly logger = new Logger('EmailSender(console)');
 
   async send(to: string, subject: string, textBody: string): Promise<void> {
+    // The body holds a live login code. `emailLoginEnabled` already keeps
+    // requests from getting here in production; this is the backstop.
+    if (isProduction()) throw new Error('no email provider is configured');
     this.logger.log(`Would send to ${to} — "${subject}"\n${textBody}`);
   }
 }
@@ -49,6 +50,7 @@ export class ResendEmailSender implements EmailSender {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ from, to, subject, text: textBody }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');

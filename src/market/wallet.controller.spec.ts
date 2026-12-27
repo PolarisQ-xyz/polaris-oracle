@@ -161,7 +161,7 @@ describe('WalletController over HTTP', () => {
     ['standard base64', `${'A'.repeat(21)}+/`],
     ['too short', 'AAAA'],
     ['too long', 'A'.repeat(1365)],
-    ['a number', 12345678901234567890123],
+    ['a number', 1234567890],
     ['an object', { $gt: '' }],
   ])('rejects a credentialId that is %s', async (_name, credentialId) => {
     await start();

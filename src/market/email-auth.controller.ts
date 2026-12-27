@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
   Logger,
   Post,
   Req,
@@ -21,7 +22,7 @@ import { VerifyEmailCodeDto } from './dto/verify-email-code.dto';
 import { EmailTradeDto } from './dto/email-trade.dto';
 import { messageOf } from './email-auth.message';
 import { SESSION_COOKIE } from '../csrf-guard';
-
+import { isProduction } from '../config/configuration';
 
 /**
  * The email-login counterpart to `WalletController`'s passkey endpoints —
@@ -49,7 +50,7 @@ export class EmailAuthController {
     try {
       await this.emailAuth.requestCode(dto.email);
     } catch (err) {
-      throw new BadRequestException(messageOf(err));
+      throw toHttpException(err);
     }
     return { sent: true };
   }
@@ -60,7 +61,7 @@ export class EmailAuthController {
     try {
       result = await this.emailAuth.verifyCode(dto.email, dto.code);
     } catch (err) {
-      throw new BadRequestException(messageOf(err));
+      throw toHttpException(err);
     }
     res.cookie(SESSION_COOKIE, result.sessionToken, this.cookieOptions());
     return { address: result.address };
@@ -93,7 +94,7 @@ export class EmailAuthController {
     try {
       result = await this.emailAuth.signAndSubmitTrade(session.email, dto.contractId, dto.function, dto.args, dto.contractKind);
     } catch (err) {
-      throw new BadRequestException(messageOf(err));
+      throw toHttpException(err);
     }
     // Best-effort admin-dashboard logging — see wallet.controller.ts's
     // `submit` handler for the identical pattern and why a failure here
@@ -121,7 +122,7 @@ export class EmailAuthController {
   }
 
   private cookieOptions() {
-    const isProd = process.env.NODE_ENV === 'production';
+    const isProd = isProduction();
     return {
       httpOnly: true,
       secure: isProd,
@@ -133,6 +134,11 @@ export class EmailAuthController {
       path: '/',
     };
   }
+}
+
+/** Keeps a deliberate status (503, 429) and turns everything else into a 400 with a message that is safe to show. */
+function toHttpException(err: unknown): HttpException {
+  return err instanceof HttpException ? err : new BadRequestException(messageOf(err));
 }
 
 function readCookie(req: Request, name: string): string | undefined {

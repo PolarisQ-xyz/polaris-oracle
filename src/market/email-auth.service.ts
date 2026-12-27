@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
@@ -9,8 +9,11 @@ import { EmailAuthRepository } from './email-auth.repository';
 import { EMAIL_SENDER, type EmailSender } from './email-sender';
 import { encryptAtRest, decryptAtRest } from './email-crypto';
 import { generateP256Keypair, signChallengeWithEmailWallet } from './email-wallet-signer';
+import { SlidingWindowLimiter } from '../sliding-window-limiter';
 import type { WireArgs } from './wire-args';
 import type { ContractKind } from './dto/prepare-auth.dto';
+
+const HOUR_MS = 60 * 60 * 1000;
 
 export class EmailAuthError extends Error {}
 
@@ -36,6 +39,10 @@ interface SessionClaims {
 @Injectable()
 export class EmailAuthService {
   private readonly logger = new Logger(EmailAuthService.name);
+  private readonly codesPerAddress: SlidingWindowLimiter;
+  private readonly codesTotal: SlidingWindowLimiter;
+  /** Wallet creations under way, so two sign-ins for one new email share a wallet instead of racing to make two. */
+  private readonly creating = new Map<string, Promise<string>>();
 
   constructor(
     private readonly config: ConfigService,
@@ -44,9 +51,23 @@ export class EmailAuthService {
     private readonly relay: AuthRelayService,
     private readonly faucet: FaucetService,
     @Inject(EMAIL_SENDER) private readonly sender: EmailSender,
-  ) {}
+  ) {
+    this.codesPerAddress = new SlidingWindowLimiter(config.get<number>('emailCodeMaxPerHourPerAddress')!, HOUR_MS);
+    this.codesTotal = new SlidingWindowLimiter(config.get<number>('emailCodeGlobalMaxPerHour')!, HOUR_MS);
+  }
 
+  private assertEnabled(): void {
+    if (!this.config.get<boolean>('emailLoginEnabled')) {
+      throw new ServiceUnavailableException('Email sign-in is not available right now. Please use a passkey instead.');
+    }
+  }
+
+  /**
+   * Limited per email address and in total, never per IP: these requests
+   * reach us through the frontend's proxy, so everyone shares its addresses.
+   */
   async requestCode(email: string): Promise<void> {
+    this.assertEnabled();
     const normalized = email.trim().toLowerCase();
     const existing = this.repo.getCode(normalized);
     const cooldownMs = this.config.get<number>('emailCodeResendCooldownSecs')! * 1000;
@@ -55,20 +76,37 @@ export class EmailAuthService {
       throw new EmailAuthError(`Please wait ${waitSecs}s before requesting another code.`);
     }
 
+    if (this.codesPerAddress.isExhausted(normalized)) {
+      throw new HttpException('Too many codes requested for this email. Try again in an hour.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (!this.codesTotal.tryConsume('all')) {
+      this.logger.error('global login code limit reached (EMAIL_CODE_GLOBAL_MAX_PER_HOUR)');
+      throw new HttpException('Too many sign-in requests right now. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    this.codesPerAddress.tryConsume(normalized);
+
     const code = randomInt(100_000, 1_000_000).toString();
     const codeHash = hashCode(code);
     const ttlMs = this.config.get<number>('emailCodeTtlSecs')! * 1000;
     this.repo.saveCode(normalized, codeHash, Date.now() + ttlMs);
 
-    await this.sender.send(
-      normalized,
-      'Your Polaris sign-in code',
-      `Your sign-in code is ${code}. It expires in ${Math.round(ttlMs / 60_000)} minutes. If you didn't request this, ignore this email.`,
-    );
+    try {
+      await this.sender.send(
+        normalized,
+        'Your Polaris sign-in code',
+        `Your sign-in code is ${code}. It expires in ${Math.round(ttlMs / 60_000)} minutes. If you didn't request this, ignore this email.`,
+      );
+    } catch (err) {
+      // The saved code is also what the resend cooldown is measured from.
+      this.repo.deleteCodeIfHash(normalized, codeHash);
+      this.logger.error(`sending a login code failed: ${(err as Error).message}`);
+      throw new ServiceUnavailableException("We couldn't send your sign-in code. Please try again.");
+    }
   }
 
   /** Verifies the code, creating (once) and returning the email's custodial wallet, plus a signed session token to hand back as a cookie. */
   async verifyCode(email: string, code: string): Promise<{ address: string; sessionToken: string }> {
+    this.assertEnabled();
     const normalized = email.trim().toLowerCase();
     const row = this.repo.getCode(normalized);
     if (!row) {
@@ -137,19 +175,45 @@ export class EmailAuthService {
     );
   }
 
-  private async getOrCreateWallet(email: string): Promise<string> {
+  private getOrCreateWallet(email: string): Promise<string> {
     const existing = this.repo.getWallet(email);
-    if (existing) return existing.address;
+    if (existing) return Promise.resolve(existing.address);
 
-    const { privateKey, publicKey } = generateP256Keypair();
+    let creation = this.creating.get(email);
+    if (!creation) {
+      creation = this.createWallet(email).finally(() => this.creating.delete(email));
+      this.creating.set(email, creation);
+    }
+    return creation;
+  }
+
+  private async createWallet(email: string): Promise<string> {
     const factoryId = this.config.get<string>('smartWalletFactoryContract');
     if (!factoryId) {
       throw new EmailAuthError('Email wallets are not configured on this server yet.');
     }
 
-    const address = await this.stellar.deployWallet(factoryId, publicKey);
-    const encrypted = encryptAtRest(privateKey, this.config.get<string>('emailWalletEncKeyHex')!);
-    this.repo.saveWallet(email, address, publicKey.toString('hex'), encrypted);
+    // Resume with the key from an attempt that didn't finish: its wallet may
+    // already exist on-chain, and `ensureWallet` returns it if so.
+    let publicKeyHex = this.repo.getPendingKey(email)?.public_key_hex;
+    if (!publicKeyHex) {
+      const { privateKey, publicKey } = generateP256Keypair();
+      publicKeyHex = publicKey.toString('hex');
+      this.repo.savePendingKey(
+        email,
+        publicKeyHex,
+        encryptAtRest(privateKey, this.config.get<string>('emailWalletEncKeyHex')!),
+      );
+    }
+
+    let address: string;
+    try {
+      address = await this.stellar.ensureWallet(factoryId, Buffer.from(publicKeyHex, 'hex'));
+    } catch (err) {
+      this.logger.error(`deploying an email wallet failed: ${(err as Error).message}`);
+      throw new ServiceUnavailableException("We couldn't set up your wallet. Please request a new code and try again.");
+    }
+    this.repo.completeWallet(email, address);
     this.logger.log(`deployed custodial wallet ${address} for a new email login`);
 
     // Best-effort: a fresh wallet holds 0 XLM and the market's `buy` pulls

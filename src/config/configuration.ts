@@ -39,6 +39,8 @@ export interface AppConfig {
   sessionTtlSecs: number;
   emailProvider: string;
   resendApiKey: string | undefined;
+  /** Whether a user can really sign in by email here. In production that takes a provider that delivers and keys that survive a restart. */
+  emailLoginEnabled: boolean;
   emailFrom: string;
   emailCodeTtlSecs: number;
   emailCodeMaxAttempts: number;
@@ -125,6 +127,29 @@ export interface AppConfig {
 }
 
 import { randomBytes } from 'node:crypto';
+
+/** Fly sets `FLY_APP_NAME`, so a deployment that forgot `NODE_ENV` still counts as production. */
+export function isProduction(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV === 'production' || Boolean(env.FLY_APP_NAME);
+}
+
+function resolveEmailLoginEnabled(): boolean {
+  const missing: string[] = [];
+  if (process.env.EMAIL_PROVIDER !== 'resend') missing.push('EMAIL_PROVIDER=resend');
+  if (!process.env.RESEND_API_KEY) missing.push('RESEND_API_KEY');
+  if (!isProduction()) {
+    // Local development reads codes from the log, unless a provider was asked for.
+    return process.env.EMAIL_PROVIDER !== 'resend' || missing.length === 0;
+  }
+  // Without these, `devFallbackSecret` makes new ones each boot and every
+  // email wallet created before a restart becomes unrecoverable.
+  if (!/^[0-9a-fA-F]{64}$/.test(process.env.EMAIL_WALLET_ENC_KEY ?? '')) missing.push('EMAIL_WALLET_ENC_KEY (64 hex characters)');
+  if (!process.env.SESSION_JWT_SECRET) missing.push('SESSION_JWT_SECRET');
+  if (missing.length === 0) return true;
+  // eslint-disable-next-line no-console
+  console.warn(`[config] email login is disabled, missing: ${missing.join(', ')}`);
+  return false;
+}
 
 /**
  * Dev-only fallback so the process can boot without every secret set —
@@ -235,6 +260,7 @@ export default (): AppConfig => ({
   // 'console' (default, logs the code — no real delivery) or 'resend'.
   emailProvider: process.env.EMAIL_PROVIDER ?? 'console',
   resendApiKey: process.env.RESEND_API_KEY,
+  emailLoginEnabled: resolveEmailLoginEnabled(),
   emailFrom: process.env.EMAIL_FROM ?? 'Polaris <login@polaris.app>',
   emailCodeTtlSecs: Number(process.env.EMAIL_CODE_TTL_SECS ?? 600), // 10 minutes
   emailCodeMaxAttempts: Number(process.env.EMAIL_CODE_MAX_ATTEMPTS ?? 5),
