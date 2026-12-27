@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { Asset, Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
+import { Account, Asset, Contract, Keypair, Networks, SorobanDataBuilder, StrKey, xdr } from '@stellar/stellar-sdk';
 import { AuthRelayService } from './auth-relay.service';
 import type { MarketRepository } from './market.repository';
 import type { PerpetualRepository } from './perpetual.repository';
@@ -90,5 +90,60 @@ describe('AuthRelayService contract allowlist', () => {
     const warn = jest.spyOn((relay as unknown as { logger: { warn: () => void } }).logger, 'warn').mockImplementation(() => undefined);
     expect(() => relay.assertSponsorableContract(NATIVE_XLM_SAC)).toThrow(BadRequestException);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(NATIVE_XLM_SAC));
+  });
+
+  it('rejects a malformed entryXdr as bad input', async () => {
+    const { relay } = makeRelay({ markets: [MARKET_ID] });
+    await expect(relay.submit(MARKET_ID, 'redeem', {}, 'AAAA', 1, {} as never)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('shows the user a plain message for a failed simulation and logs the raw one', async () => {
+    const { relay } = makeRelay({ markets: [MARKET_ID] });
+    const internals = relay as unknown as { server: Record<string, jest.Mock>; logger: { warn: jest.Mock } };
+    internals.server.getAccount = jest.fn().mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+    internals.server.simulateTransaction = jest.fn().mockResolvedValue({ error: 'HostError: Error(Contract, #9)', events: [] });
+    const warn = jest.spyOn(internals.logger, 'warn').mockImplementation(() => undefined);
+    const err: Error = await relay.prepare(WALLET, MARKET_ID, 'redeem', {}).catch((e) => e);
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect(err.message).not.toMatch(/HostError|simulation/);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('HostError: Error(Contract, #9)'));
+  });
+
+  describe('sending', () => {
+    const send = (relay: AuthRelayService) =>
+      (relay as unknown as { sponsorAndSend: (...a: unknown[]) => Promise<string> }).sponsorAndSend(
+        new Contract(MARKET_ID).call('redeem'), MARKET_ID, 'redeem', WALLET,
+      );
+    function ready(sendStatus: string) {
+      const { relay } = makeRelay({ markets: [MARKET_ID] });
+      const internals = relay as unknown as { server: Record<string, jest.Mock>; pollTransaction: jest.Mock; logger: { error: () => void } };
+      internals.server.getAccount = jest.fn().mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+      internals.server.simulateTransaction = jest.fn().mockResolvedValue({
+        _parsed: true, transactionData: new SorobanDataBuilder(), minResourceFee: '1', result: { auth: [], retval: xdr.ScVal.scvVoid() }, latestLedger: 1,
+      });
+      internals.server.sendTransaction = jest.fn().mockResolvedValue({ status: sendStatus, hash: 'HASH' });
+      internals.pollTransaction = jest.fn();
+      jest.spyOn(internals.logger, 'error').mockImplementation(() => undefined);
+      return { relay, poll: internals.pollTransaction };
+    }
+
+    it.each(['ERROR', 'TRY_AGAIN_LATER'])('says nothing was sent when the network answers %s', async (status) => {
+      const { relay, poll } = ready(status);
+      await expect(send(relay)).rejects.toMatchObject({ status: 503, message: expect.stringMatching(/was not sent/) });
+      expect(poll).not.toHaveBeenCalled();
+    });
+
+    it('does not call an unconfirmed transaction a failure', async () => {
+      const { relay, poll } = ready('PENDING');
+      poll.mockRejectedValue(new Error('not confirmed'));
+      await expect(send(relay)).rejects.toMatchObject({ status: 504, message: expect.stringMatching(/not confirmed yet.*HASH/) });
+    });
+
+    it('returns the hash on success and a plain message on an on-chain failure', async () => {
+      const { relay, poll } = ready('PENDING');
+      poll.mockResolvedValueOnce({ status: 'SUCCESS' }).mockResolvedValueOnce({ status: 'FAILED' });
+      await expect(send(relay)).resolves.toBe('HASH');
+      await expect(send(relay)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/failed on the network/) });
+    });
   });
 });

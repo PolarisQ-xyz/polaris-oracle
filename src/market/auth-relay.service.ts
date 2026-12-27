@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, GatewayTimeoutException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   BASE_FEE,
@@ -19,10 +19,12 @@ import { buildSponsoredCallArgs, type WireArgs } from './wire-args';
 import type { ContractKind } from './dto/prepare-auth.dto';
 import { MarketRepository } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
+import { friendlySimulationError } from './relay-errors';
 import { SourceAccountBusyError, withSourceAccount } from './source-account-lock';
 
 /** Long enough for a few queued transactions, short enough that the user's signature (~10 minutes) is still good. */
 const SPONSOR_MAX_WAIT_MS = 60_000;
+const NOT_SENT = 'The network is busy and your transaction was not sent. Please try again.';
 
 /** `polaris-market`/`polaris-perpetual` share every sponsorable function's
  * name and shape (see `polaris-contracts/README.md`'s "The perpetual
@@ -137,10 +139,11 @@ export class AuthRelayService {
 
     const sim = await this.server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
-      throw new BadRequestException(`simulation failed: ${sim.error}`);
+      throw this.simulationFailure(sim, contractId, functionName, walletAddress);
     }
     if (!rpc.Api.isSimulationSuccess(sim)) {
-      throw new BadRequestException('simulation did not succeed');
+      this.logger.warn(`${functionName} on ${contractId}: simulation returned neither success nor error`);
+      throw new BadRequestException('The network could not process this transaction. Please try again.');
     }
 
     const entries = sim.result?.auth ?? [];
@@ -177,7 +180,12 @@ export class AuthRelayService {
     contractKind?: ContractKind,
   ): Promise<{ txHash: string; walletAddress: string }> {
     this.assertSponsorableContract(contractId, contractKind);
-    const unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
+    let unsignedEntry: xdr.SorobanAuthorizationEntry;
+    try {
+      unsignedEntry = xdr.SorobanAuthorizationEntry.fromXDR(entryXdr, 'base64');
+    } catch {
+      throw new BadRequestException('entryXdr is not a valid authorization entry');
+    }
 
     // Read the authorizing address back out of the entry itself rather than
     // trust a client-supplied field for it: the entry is what's actually
@@ -202,18 +210,23 @@ export class AuthRelayService {
 
     // The sponsor account also settles markets, moves vault money and pays
     // for every other user's trade; see `withSourceAccount`.
-    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op), {
+    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op, contractId, functionName, walletAddress), {
       maxWaitMs: SPONSOR_MAX_WAIT_MS,
     }).catch((err: unknown) => {
       if (err instanceof SourceAccountBusyError) {
-        throw new ServiceUnavailableException('The network is busy and your transaction was not sent. Please try again.');
+        throw new ServiceUnavailableException(NOT_SENT);
       }
       throw err;
     });
     return { txHash, walletAddress };
   }
 
-  private async sponsorAndSend(op: xdr.Operation): Promise<string> {
+  private async sponsorAndSend(
+    op: xdr.Operation,
+    contractId: string,
+    functionName: string,
+    walletAddress: string,
+  ): Promise<string> {
     const sourceAccount = await this.server.getAccount(this.keypair.publicKey());
     let tx = new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
@@ -225,22 +238,49 @@ export class AuthRelayService {
 
     const sim = await this.server.simulateTransaction(tx);
     if (rpc.Api.isSimulationError(sim)) {
-      throw new BadRequestException(`simulation failed: ${sim.error}`);
+      throw this.simulationFailure(sim, contractId, functionName, walletAddress);
     }
     tx = rpc.assembleTransaction(tx, sim).build();
     tx.sign(this.keypair);
 
     const sendRes = await this.server.sendTransaction(tx);
-    if (sendRes.status === 'ERROR') {
-      throw new BadRequestException(`submit failed: ${JSON.stringify(sendRes.errorResult)}`);
+    if (sendRes.status === 'ERROR' || sendRes.status === 'TRY_AGAIN_LATER') {
+      this.logger.error(
+        `${functionName} on ${contractId}: network answered ${sendRes.status}: ${JSON.stringify(sendRes.errorResult)}`,
+      );
+      throw new ServiceUnavailableException(NOT_SENT);
     }
 
-    const finalRes = await this.pollTransaction(sendRes.hash);
+    let finalRes: rpc.Api.GetTransactionResponse;
+    try {
+      finalRes = await this.pollTransaction(sendRes.hash);
+    } catch (err) {
+      this.logger.error(`${functionName} on ${contractId}: ${(err as Error).message}`);
+      // It may still land, so this must not read as a failure to retry.
+      throw new GatewayTimeoutException(
+        `Your transaction was sent but is not confirmed yet. Check your positions before trying again. (tx ${sendRes.hash})`,
+      );
+    }
     if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-      throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
+      this.logger.error(`${functionName} on ${contractId}: transaction ${sendRes.hash} ended as ${finalRes.status}`);
+      throw new BadRequestException(
+        'Your transaction failed on the network and your funds have not moved. The price may have changed, please try again.',
+      );
     }
 
     return sendRes.hash;
+  }
+
+  /** Logs the raw host error and returns one written for the user. */
+  private simulationFailure(
+    sim: rpc.Api.SimulateTransactionErrorResponse,
+    contractId: string,
+    functionName: string,
+    walletAddress: string,
+  ): BadRequestException {
+    this.logger.warn(`${functionName} on ${contractId} for ${walletAddress} failed simulation: ${sim.error}`);
+    const spec = this.perpetuals.getById(contractId) ? perpetualSpec : marketSpec;
+    return new BadRequestException(friendlySimulationError(sim, { contractId, walletAddress, spec }));
   }
 
   private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {
