@@ -6,6 +6,7 @@ import { PerpetualRepository } from './perpetual.repository';
 import { EmailAuthRepository } from './email-auth.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
 import { StellarService } from './stellar.service';
+import { VaultRepository } from './vault.repository';
 
 const DEFAULT_LIST_LIMIT = 50;
 
@@ -29,6 +30,7 @@ export class AdminController {
     private readonly emailWallets: EmailAuthRepository,
     private readonly activity: AdminActivityRepository,
     private readonly stellar: StellarService,
+    private readonly vaultRepo: VaultRepository,
   ) {}
 
   @Get('overview')
@@ -118,6 +120,33 @@ export class AdminController {
       balanceStroops: balance.toString(),
       totalDepositedStroops: totalDeposited.toString(),
       recentWithdrawals: this.activity.getRecentVaultFlows(parseLimit(limit)),
+      recovery: this.vaultRecovery(vaultContract),
+    };
+  }
+
+  /** How much of the vault's money has come back from finalized markets, what is still being retried, and withdrawals no market has used yet. */
+  private vaultRecovery(vaultContract: string) {
+    const rows = this.vaultRepo.listRedemptions(vaultContract);
+    const redeemed = rows.filter((r) => r.outcome === 'redeemed');
+    return {
+      recoveredStroops: redeemed.reduce((sum, r) => sum + BigInt(r.amount_stroops ?? 0), 0n).toString(),
+      marketsRedeemed: redeemed.length,
+      marketsWithNothingToRedeem: rows.filter((r) => r.outcome === 'nothing_to_redeem').length,
+      retrying: rows
+        .filter((r) => r.outcome === 'retry')
+        .map((r) => ({
+          marketContractId: r.market_contract_id,
+          attempts: r.attempts,
+          nextAttemptAt: r.next_attempt_at,
+          lastError: r.last_error,
+        })),
+      unusedWithdrawals: this.vaultRepo.listSeeds().map((s) => ({
+        feedId: s.feed_id,
+        status: s.status,
+        amountStroops: s.amount_stroops,
+        txHash: s.tx_hash,
+        createdAt: s.created_at,
+      })),
     };
   }
 

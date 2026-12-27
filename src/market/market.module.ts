@@ -25,6 +25,8 @@ import { MarketRepository, MARKETS_DB_PATH } from './market.repository';
 import { PerpetualRepository, PERPETUALS_DB_PATH } from './perpetual.repository';
 import { EmailAuthRepository } from './email-auth.repository';
 import { AdminActivityRepository } from './admin-activity.repository';
+import { VaultRepository } from './vault.repository';
+import { VaultService } from './vault.service';
 import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sender';
 
 @Module({
@@ -48,6 +50,8 @@ import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sen
     PerpetualRepository,
     EmailAuthRepository,
     AdminActivityRepository,
+    VaultRepository,
+    VaultService,
     ConsoleEmailSender,
     ResendEmailSender,
     {

@@ -25,6 +25,7 @@ function makeController(markets: WatchedMarket[]): AdminController {
     { countWalletActions: () => 0, countSettlementChecksByOutcome: () => ({}) } as never,
     { getRecentSettlementChecks: () => [] } as never,
     {} as never,
+    {} as never,
   );
 }
 

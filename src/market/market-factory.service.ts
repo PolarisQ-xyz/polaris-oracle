@@ -4,6 +4,7 @@ import { MarketRepository } from './market.repository';
 import { MarketService } from './market.service';
 import { MarketEvents } from './market-events';
 import { StellarService } from './stellar.service';
+import { VaultService } from './vault.service';
 import { AdminActivityRepository } from './admin-activity.repository';
 import { fetchHermesPriceCents } from './pyth-price';
 import type { WatchedMarket } from './market.types';
@@ -50,6 +51,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
     private readonly config: ConfigService,
     private readonly events: MarketEvents,
     private readonly activity: AdminActivityRepository,
+    private readonly vault: VaultService,
   ) {}
 
   onModuleInit(): void {
@@ -61,7 +63,10 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
     this.events.on('finalized', (m: WatchedMarket) => {
       try {
         const entry = this.catalogEntry(m.feedId);
-        if (entry) void this.rollFeed(entry);
+        // The successor first: it only touches the vault backlog if the
+        // vault is short, so users aren't left waiting on the full sweep.
+        if (entry) void this.rollFeed(entry).then(() => this.vault.sweep());
+        else void this.vault.sweep();
       } catch (err) {
         // EventEmitter doesn't catch listener exceptions itself — an
         // unhandled one here would become an unhandled rejection, not a
@@ -105,6 +110,9 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       else if (outcome.status === 'failed') result.failed.push({ symbol: entry.symbol, error: outcome.error });
       else result.created.push({ symbol: entry.symbol, contractId: outcome.contractId, strikePriceCents: outcome.strikePriceCents });
     }
+    // Not awaited: a first run over a long history takes minutes, and
+    // `POST /markets/factory/run` waits on this method. `sweep` never throws.
+    void this.vault.sweep();
     return result;
   }
 
@@ -158,37 +166,46 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    const adopted = await this.adoptUnfinishedMarket(entry);
+    if (adopted) return adopted;
+
     const strikePriceCents = await this.fetchStrikePriceCents(entry, reflectorContract);
     const now = Math.floor(Date.now() / 1000);
     const expiry = now + this.config.get<number>('marketFactoryExpirySecs')!;
     const gracePeriodSecs = this.config.get<number>('marketFactoryGracePeriodSecs')!;
-    const initialLiquidityStroops = BigInt(this.config.get<string>('marketFactoryInitialLiquidityStroops')!);
 
-    // Withdraw before deploy: a failed withdrawal (vault underfunded, admin
-    // mismatch, ...) throws here and this feed is skipped for this run —
-    // deployMarket never runs, so there's no partially-funded market left
-    // behind. See the module doc: every entry fails independently.
-    const withdrawTxHash = await this.stellar.vaultWithdraw(vaultContract, initialLiquidityStroops);
+    // Money before deploy: if the vault is short (even after redeeming
+    // finalized markets) this throws and nothing is deployed. If a deploy
+    // failed earlier, this returns that attempt's unused withdrawal.
+    const seed = await this.vault.acquireSeed(
+      vaultContract,
+      entry.feedId,
+      BigInt(this.config.get<string>('marketFactoryInitialLiquidityStroops')!),
+    );
+    const initialLiquidityStroops = seed.amountStroops;
 
-    const { contractId } = await this.stellar.deployMarket({
-      strikePriceCents,
-      expiry: BigInt(expiry),
-      gracePeriodSecs: BigInt(gracePeriodSecs),
-      lazerContract,
-      feedId: entry.feedId,
-      baseFeeBps: this.config.get<number>('marketFactoryBaseFeeBps')!,
-      minFeeBps: this.config.get<number>('marketFactoryMinFeeBps')!,
-      // The vault, not this process's own address — its own redeem_from_market
-      // is how it later collects the payout back into shared custody. See
-      // polaris-contracts/README.md's "The capital-efficiency vault".
-      treasury: vaultContract,
-      initialLiquidityStroops,
-      collateralAsset: nativeXlmSac,
-      reflectorContract,
-      reflectorAsset: this.config.get<string>('reflectorAsset')!,
-      reflectorMaxStalenessSecs: BigInt(this.config.get<string>('reflectorMaxStalenessSecs')!),
-      reflectorToleranceBps: this.config.get<number>('reflectorToleranceBps')!,
-    });
+    const { contractId } = await this.stellar.deployMarket(
+      {
+        strikePriceCents,
+        expiry: BigInt(expiry),
+        gracePeriodSecs: BigInt(gracePeriodSecs),
+        lazerContract,
+        feedId: entry.feedId,
+        baseFeeBps: this.config.get<number>('marketFactoryBaseFeeBps')!,
+        minFeeBps: this.config.get<number>('marketFactoryMinFeeBps')!,
+        // The vault, not this process's own address — its own redeem_from_market
+        // is how it later collects the payout back into shared custody. See
+        // polaris-contracts/README.md's "The capital-efficiency vault".
+        treasury: vaultContract,
+        initialLiquidityStroops,
+        collateralAsset: nativeXlmSac,
+        reflectorContract,
+        reflectorAsset: this.config.get<string>('reflectorAsset')!,
+        reflectorMaxStalenessSecs: BigInt(this.config.get<string>('reflectorMaxStalenessSecs')!),
+        reflectorToleranceBps: this.config.get<number>('reflectorToleranceBps')!,
+      },
+      (id) => this.vault.setSeedMarket(entry.feedId, id),
+    );
 
     this.markets.watch({
       contractId,
@@ -197,6 +214,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       gracePeriodSecs,
       feedId: entry.feedId,
     });
+    this.vault.releaseSeed(entry.feedId);
 
     // Best-effort admin-dashboard logging, once the market that withdrawal
     // actually funded is known — see AdminActivityRepository's doc comment:
@@ -207,7 +225,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
         vaultContractId: vaultContract,
         amountStroops: initialLiquidityStroops.toString(),
         marketContractId: contractId,
-        txHash: withdrawTxHash,
+        txHash: seed.txHash,
       });
     } catch (err) {
       this.logger.warn(`failed to record admin-activity vault_flow for ${contractId}: ${(err as Error).message}`);
@@ -215,6 +233,39 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
 
     this.logger.log(`factory created market ${contractId} for ${entry.symbol} (strike ${strikePriceCents}c)`);
     return { contractId, strikePriceCents };
+  }
+
+  /**
+   * An earlier attempt may have deployed and funded a market and then lost
+   * track of it (a CLI timeout on a call that landed, a crash before
+   * `watch`). Its seed remembers the contract, so check that first: if the
+   * market exists, track it; deploying another would spend money twice.
+   */
+  private async adoptUnfinishedMarket(
+    entry: FeedCatalogEntry,
+  ): Promise<{ contractId: string; strikePriceCents: bigint } | undefined> {
+    const contractId = this.vault.getSeed(entry.feedId)?.market_contract_id;
+    if (!contractId) return undefined;
+
+    if (this.repo.getById(contractId)) {
+      this.vault.releaseSeed(entry.feedId); // crashed between `watch` and `releaseSeed`
+      return undefined;
+    }
+    if (!(await this.stellar.isMarketInitialized(contractId))) {
+      this.vault.setSeedMarket(entry.feedId, null); // never funded: the seed is still ours to use
+      return undefined;
+    }
+    const state = await this.stellar.getMarketState(contractId);
+    this.markets.watch({
+      contractId,
+      strikePriceCents: state.strikePrice,
+      expiry: Number(state.expiry),
+      gracePeriodSecs: Number(state.gracePeriod),
+      feedId: state.feedId,
+    });
+    this.vault.releaseSeed(entry.feedId);
+    this.logger.warn(`factory adopted ${contractId} for ${entry.symbol}, deployed by an earlier attempt that did not finish`);
+    return { contractId, strikePriceCents: BigInt(state.strikePrice) };
   }
 
   /**

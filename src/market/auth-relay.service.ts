@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   BASE_FEE,
@@ -19,6 +19,10 @@ import { buildSponsoredCallArgs, type WireArgs } from './wire-args';
 import type { ContractKind } from './dto/prepare-auth.dto';
 import { MarketRepository } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
+import { SourceAccountBusyError, withSourceAccount } from './source-account-lock';
+
+/** Long enough for a few queued transactions, short enough that the user's signature (~10 minutes) is still good. */
+const SPONSOR_MAX_WAIT_MS = 60_000;
 
 /** `polaris-market`/`polaris-perpetual` share every sponsorable function's
  * name and shape (see `polaris-contracts/README.md`'s "The perpetual
@@ -196,6 +200,20 @@ export class AuthRelayService {
     const op = new Contract(contractId).call(functionName, ...scArgs);
     op.body().invokeHostFunctionOp().auth([signedEntry]);
 
+    // The sponsor account also settles markets, moves vault money and pays
+    // for every other user's trade; see `withSourceAccount`.
+    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op), {
+      maxWaitMs: SPONSOR_MAX_WAIT_MS,
+    }).catch((err: unknown) => {
+      if (err instanceof SourceAccountBusyError) {
+        throw new ServiceUnavailableException('The network is busy and your transaction was not sent. Please try again.');
+      }
+      throw err;
+    });
+    return { txHash, walletAddress };
+  }
+
+  private async sponsorAndSend(op: xdr.Operation): Promise<string> {
     const sourceAccount = await this.server.getAccount(this.keypair.publicKey());
     let tx = new TransactionBuilder(sourceAccount, {
       fee: BASE_FEE,
@@ -222,7 +240,7 @@ export class AuthRelayService {
       throw new BadRequestException(`transaction ${sendRes.hash} did not succeed: ${finalRes.status}`);
     }
 
-    return { txHash: sendRes.hash, walletAddress };
+    return sendRes.hash;
   }
 
   private async pollTransaction(txHash: string, attempts = 30, delayMs = 2000): Promise<rpc.Api.GetTransactionResponse> {

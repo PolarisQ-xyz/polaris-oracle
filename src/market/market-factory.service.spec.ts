@@ -3,6 +3,8 @@ import { MarketFactoryService, type FeedCatalogEntry } from './market-factory.se
 import { MarketRepository } from './market.repository';
 import { MarketService } from './market.service';
 import { MarketEvents } from './market-events';
+import { VaultRepository } from './vault.repository';
+import { VaultService } from './vault.service';
 import type { AdminActivityRepository } from './admin-activity.repository';
 import type { WatchedMarket } from './market.types';
 
@@ -13,7 +15,7 @@ const XLM_ENTRY: FeedCatalogEntry = { feedId: 100, hermesFeedId: '0xaaaa', symbo
 const BTC_ENTRY: FeedCatalogEntry = { feedId: 200, hermesFeedId: '0xbbbb', symbol: 'BTC/USD' };
 
 /** Flushes fire-and-forget async chains (`void this.run()`, the 'finalized' listener's `void this.rollFeed(...)`) the same way market.service.spec.ts does. */
-async function flushMicrotasks(iterations = 20): Promise<void> {
+async function flushMicrotasks(iterations = 60): Promise<void> {
   for (let i = 0; i < iterations; i++) {
     await Promise.resolve();
   }
@@ -22,6 +24,8 @@ async function flushMicrotasks(iterations = 20): Promise<void> {
 function makeRepo(existing: WatchedMarket[] = []): MarketRepository {
   return {
     getByFeedId: jest.fn((feedId: number) => existing.filter((m) => m.feedId === feedId)),
+    getById: jest.fn((id: string) => existing.find((m) => m.contractId === id)),
+    getAll: jest.fn(() => existing),
   } as unknown as MarketRepository;
 }
 
@@ -53,6 +57,23 @@ function makeConfig(overrides: Record<string, unknown> = {}): ConfigService {
     ...overrides,
   };
   return { get: jest.fn((key: string) => values[key]) } as unknown as ConfigService;
+}
+
+/** Real VaultService over an in-memory database, so these tests cover the money path as it actually runs. The vault is full unless a test says otherwise. */
+function makeFactory(
+  repo: MarketRepository,
+  markets: MarketService,
+  stellar: Record<string, jest.Mock>,
+  config: ConfigService,
+  events: MarketEvents,
+  activity: AdminActivityRepository,
+  vaultRepo = new VaultRepository(':memory:', config),
+): MarketFactoryService {
+  stellar.vaultBalance ??= jest.fn().mockResolvedValue(10_000_000_000n);
+  stellar.getMarketState ??= jest.fn().mockResolvedValue({ status: 'ResolvedYes' });
+  stellar.getPosition ??= jest.fn().mockResolvedValue([0n, 0n]);
+  const vault = new VaultService(vaultRepo, repo, stellar as any, config);
+  return new MarketFactoryService(repo, markets, stellar as any, config, events, activity, vault);
 }
 
 function watchedMarket(overrides: Partial<WatchedMarket> = {}): WatchedMarket {
@@ -97,7 +118,7 @@ describe('MarketFactoryService — run()', () => {
     const config = makeConfig();
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
     expect(result.skipped).toEqual(['XLM/USD']);
@@ -116,10 +137,10 @@ describe('MarketFactoryService — run()', () => {
     const config = makeConfig();
     mockHermesFetch({ price: '10000000', expo: -8 }); // 0.10 USD -> 10 cents
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
-    expect(stellar.vaultWithdraw).toHaveBeenCalledWith('CVAULT', 1_000_000_000n);
+    expect(stellar.vaultWithdraw).toHaveBeenCalledWith('CVAULT', 1_000_000_000n, expect.any(Function));
     expect(stellar.deployMarket).toHaveBeenCalledWith(
       expect.objectContaining({
         strikePriceCents: 10n,
@@ -129,6 +150,7 @@ describe('MarketFactoryService — run()', () => {
         lazerContract: 'CLAZER',
         initialLiquidityStroops: 1_000_000_000n,
       }),
+      expect.any(Function),
     );
     expect(markets.watch).toHaveBeenCalledWith(
       expect.objectContaining({ contractId: 'CNEWMARKET', feedId: 100, strikePriceCents: '10' }),
@@ -155,11 +177,11 @@ describe('MarketFactoryService — run()', () => {
     const config = makeConfig();
     mockHermesFetch('error');
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
     expect(stellar.getReflectorPriceCents).toHaveBeenCalledWith('CREFLECTOR', 'XLM');
-    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ strikePriceCents: 19n }));
+    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ strikePriceCents: 19n }), expect.any(Function));
     expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '19' }]);
     expect(result.failed).toEqual([]);
   });
@@ -174,7 +196,7 @@ describe('MarketFactoryService — run()', () => {
     const config = makeConfig();
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
     expect(stellar.deployMarket).not.toHaveBeenCalled();
@@ -211,7 +233,7 @@ describe('MarketFactoryService — run()', () => {
       } as unknown as Response;
     }) as unknown as typeof fetch;
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
     expect(result.failed).toEqual([]);
@@ -230,7 +252,7 @@ describe('MarketFactoryService — run()', () => {
     const config = makeConfig({ vaultContract: undefined });
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
     expect(result.failed).toHaveLength(1);
@@ -259,7 +281,7 @@ describe('MarketFactoryService — auto-rolling successors', () => {
     const events = new MarketEvents();
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, events, makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, events, makeActivity());
     svc.onModuleInit();
     await flushMicrotasks(); // let the boot-time run() settle — COLD is still watching, so it should skip
     expect(stellar.deployMarket).not.toHaveBeenCalled();
@@ -271,7 +293,7 @@ describe('MarketFactoryService — auto-rolling successors', () => {
     events.emit('finalized', existing[0]);
     await flushMicrotasks();
 
-    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ feedId: 100 }));
+    expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ feedId: 100 }), expect.any(Function));
     expect(markets.watch).toHaveBeenCalledWith(expect.objectContaining({ contractId: 'CNEW' }));
     svc.onModuleDestroy();
   });
@@ -288,7 +310,7 @@ describe('MarketFactoryService — auto-rolling successors', () => {
     const events = new MarketEvents();
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, events, makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, events, makeActivity());
     svc.onModuleInit();
     await flushMicrotasks();
     stellar.deployMarket.mockClear();
@@ -310,7 +332,7 @@ describe('MarketFactoryService — auto-rolling successors', () => {
     const config = makeConfig();
     mockHermesFetch({ price: '10000000', expo: -8 });
 
-    const svc = new MarketFactoryService(repo, markets, stellar as any, config, new MarketEvents(), makeActivity());
+    const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     // Both calls' synchronous prefix (hasOpenMarket + rolling.add) runs to
     // completion before either hits its first await (inside the Hermes
     // fetch) — JS run-to-completion semantics guarantee the second call
@@ -322,5 +344,120 @@ describe('MarketFactoryService — auto-rolling successors', () => {
     expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
     const statuses = [r1.status, r2.status].sort();
     expect(statuses).toEqual(['created', 'skipped']);
+  });
+});
+
+describe('MarketFactoryService — a failed deploy never costs the vault twice', () => {
+  const setup = (stellar: Record<string, jest.Mock>, existing: WatchedMarket[] = []) => {
+    const config = makeConfig();
+    const vaultRepo = new VaultRepository(':memory:', config);
+    const markets = makeMarkets();
+    mockHermesFetch({ price: '10000000', expo: -8 });
+    const svc = makeFactory(makeRepo(existing), markets, stellar, config, new MarketEvents(), makeActivity(), vaultRepo);
+    return { svc, markets, vaultRepo };
+  };
+  const withdrawOk = () =>
+    jest.fn(async (_v: string, _a: bigint, onSigned: (h: string) => void) => {
+      onSigned('WITHDRAWTX');
+      return 'WITHDRAWTX';
+    });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('withdraws once however many times the deploy fails, then uses that same money', async () => {
+    const stellar = {
+      vaultWithdraw: withdrawOk(),
+      deployMarket: jest.fn().mockRejectedValue(new Error('deploy failed')),
+    };
+    const { svc, vaultRepo } = setup(stellar);
+    for (let i = 0; i < 5; i++) {
+      expect((await svc.run()).failed).toEqual([{ symbol: 'XLM/USD', error: 'deploy failed' }]);
+    }
+    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
+
+    stellar.deployMarket.mockResolvedValue({ contractId: 'CNEW', initTxHash: '' });
+    expect((await svc.run()).created).toHaveLength(1);
+    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
+    expect(vaultRepo.listSeeds()).toEqual([]);
+
+    // The seed is spent: the market after that one needs its own withdrawal.
+    await svc.run();
+    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(2);
+  });
+
+  it('adopts a market that was funded on-chain although the deploy reported failure', async () => {
+    const stellar = {
+      vaultWithdraw: withdrawOk(),
+      deployMarket: jest.fn(async (_p: unknown, onDeployed: (id: string) => void) => {
+        onDeployed('CLOST');
+        throw new Error('timed out');
+      }),
+      isMarketInitialized: jest.fn().mockResolvedValue(true),
+      getMarketState: jest
+        .fn()
+        .mockResolvedValue({ status: 'Open', strikePrice: '11', expiry: '2000000000', gracePeriod: '3600', feedId: 100 }),
+    };
+    const { svc, markets, vaultRepo } = setup(stellar);
+    await svc.run();
+    const second = await svc.run();
+
+    expect(second.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CLOST', strikePriceCents: '11' }]);
+    expect(markets.watch).toHaveBeenCalledWith({
+      contractId: 'CLOST',
+      strikePriceCents: '11',
+      expiry: 2_000_000_000,
+      gracePeriodSecs: 3600,
+      feedId: 100,
+    });
+    expect(stellar.deployMarket).toHaveBeenCalledTimes(1);
+    expect(vaultRepo.listSeeds()).toEqual([]);
+  });
+
+  it('redeploys with the same money when the earlier contract was never funded', async () => {
+    const stellar = {
+      vaultWithdraw: withdrawOk(),
+      deployMarket: jest
+        .fn()
+        .mockImplementationOnce(async (_p: unknown, onDeployed: (id: string) => void) => {
+          onDeployed('CEMPTY');
+          throw new Error('initialize failed');
+        })
+        .mockResolvedValueOnce({ contractId: 'CNEW', initTxHash: '' }),
+      isMarketInitialized: jest.fn().mockResolvedValue(false),
+    };
+    const { svc } = setup(stellar);
+    await svc.run();
+    expect((await svc.run()).created[0].contractId).toBe('CNEW');
+    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
+  });
+
+  it('deploys nothing while it cannot tell whether the earlier market was funded', async () => {
+    const stellar = {
+      vaultWithdraw: withdrawOk(),
+      deployMarket: jest.fn(async (_p: unknown, onDeployed: (id: string) => void) => {
+        onDeployed('CLOST');
+        throw new Error('timed out');
+      }),
+      isMarketInitialized: jest.fn().mockRejectedValue(new Error('rpc down')),
+    };
+    const { svc } = setup(stellar);
+    await svc.run();
+    expect((await svc.run()).failed[0].error).toBe('rpc down');
+    expect(stellar.deployMarket).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-track a market it already tracks after a crash before the seed was released', async () => {
+    const stellar = {
+      vaultWithdraw: withdrawOk(),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEW', initTxHash: '' }),
+    };
+    const { svc, markets, vaultRepo } = setup(stellar, [watchedMarket({ contractId: 'CDONE', status: 'settled' })]);
+    vaultRepo.beginSeed(100, 1_000_000_000n);
+    vaultRepo.markSeedHeld(100);
+    vaultRepo.setSeedMarket(100, 'CDONE');
+    await svc.run();
+    expect(markets.watch).toHaveBeenCalledTimes(1);
+    expect(markets.watch).toHaveBeenCalledWith(expect.objectContaining({ contractId: 'CNEW' }));
+    expect(stellar.vaultWithdraw).toHaveBeenCalledTimes(1);
   });
 });
