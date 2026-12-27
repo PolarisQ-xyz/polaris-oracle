@@ -3,6 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { SlidingWindowLimiter } from '../sliding-window-limiter';
 
 const HOUR_MS = 60 * 60 * 1000;
+/** Friendbot takes about 7s when healthy. All attempts together stay under the 40s the frontend waits. */
+const ATTEMPTS = 3;
+const ATTEMPT_TIMEOUT_MS = 12_000;
+const RETRY_DELAY_MS = 1_000;
 
 /**
  * In-memory sliding window, keyed by address (not IP — a faucet abuser can
@@ -25,18 +29,31 @@ export class FaucetService {
   }
 
   async fund(address: string): Promise<{ funded: boolean; alreadyExists: boolean }> {
-    const friendbotUrl = this.config.get<string>('friendbotUrl')!;
-    const res = await fetch(`${friendbotUrl}?addr=${encodeURIComponent(address)}`);
-    if (res.ok) {
+    const { ok, status, body } = await this.askFriendbot(address);
+    if (ok) {
       return { funded: true, alreadyExists: false };
     }
-    const body = await res.text().catch(() => '');
-    if (res.status === 400 && body.includes('createAccountAlreadyExist')) {
+    if (status === 400 && body.includes('createAccountAlreadyExist')) {
       // Account already exists on testnet — Friendbot only creates new
       // accounts, it won't top up an existing one. Not an error from the
       // caller's point of view.
       return { funded: false, alreadyExists: true };
     }
-    throw new Error(`friendbot funding failed: ${res.status} ${body}`);
+    throw new Error(`friendbot funding failed: ${status} ${body}`);
+  }
+
+  /** Retries dropped connections and 5xx: a wallet left unfunded can't place its first bet. At worst a wallet gets test XLM twice. */
+  private async askFriendbot(address: string): Promise<{ ok: boolean; status: number; body: string }> {
+    const url = `${this.config.get<string>('friendbotUrl')!}?addr=${encodeURIComponent(address)}`;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS) });
+        const answer = { ok: res.ok, status: res.status, body: res.ok ? '' : await res.text().catch(() => '') };
+        if (res.status < 500 || attempt === ATTEMPTS) return answer;
+      } catch (err) {
+        if (attempt === ATTEMPTS) throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    }
   }
 }

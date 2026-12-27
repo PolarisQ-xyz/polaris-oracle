@@ -74,4 +74,32 @@ describe('FaucetService', () => {
       global.fetch = realFetch;
     }
   });
+
+  describe('retries', () => {
+    const answer = (status: number, body = '') => ({ ok: status < 400, status, text: async () => body });
+    let fetchMock: jest.SpyInstance;
+    beforeEach(() => (fetchMock = jest.spyOn(global, 'fetch')));
+    afterEach(() => fetchMock.mockRestore());
+
+    it('funds a wallet despite a dropped connection and a 5xx', async () => {
+      fetchMock
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockResolvedValueOnce(answer(503) as any)
+        .mockResolvedValueOnce(answer(200) as any);
+      await expect(new FaucetService(makeConfig()).fund('C')).resolves.toEqual({ funded: true, alreadyExists: false });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('gives up after three tries', async () => {
+      fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+      await expect(new FaucetService(makeConfig()).fund('C')).rejects.toThrow('fetch failed');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not repeat a refusal', async () => {
+      fetchMock.mockResolvedValue(answer(400, 'bad address') as any);
+      await expect(new FaucetService(makeConfig()).fund('C')).rejects.toThrow('400');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
 });
