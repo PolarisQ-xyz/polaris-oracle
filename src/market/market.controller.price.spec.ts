@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MarketController } from './market.controller';
 import type { MarketService } from './market.service';
@@ -5,6 +6,8 @@ import type { MarketFactoryService } from './market-factory.service';
 import type { StellarService } from './stellar.service';
 import type { FaucetService } from './faucet.service';
 import type { OddsSnapshotRepository } from './odds-snapshot.repository';
+
+const ID = `C${'A'.repeat(55)}`;
 
 function makeController(opts: {
   yesBps: number;
@@ -36,17 +39,22 @@ describe('MarketController.price — the "Chg" figure the frontend ticker shows'
       pastSnapshot: { yesBps: 5000, noBps: 5000, capturedAt: 1000 },
     });
 
-    const result = await controller.price('C1');
+    const result = await controller.price(ID);
 
     expect(result).toEqual({ yesBps: 6200, noBps: 3800, yesBpsChange: 1200 });
-    expect(oddsSnapshots.closestBefore).toHaveBeenCalledWith('C1', expect.any(Number));
+    expect(oddsSnapshots.closestBefore).toHaveBeenCalledWith(ID, expect.any(Number));
   });
 
   it('reports null, not 0, when no snapshot exists that far back yet', async () => {
     const { controller } = makeController({ yesBps: 5000, noBps: 5000, pastSnapshot: undefined });
 
-    const result = await controller.price('C1');
+    const result = await controller.price(ID);
 
     expect(result.yesBpsChange).toBeNull();
+  });
+
+  it('rejects an id that cannot be a contract', async () => {
+    const { controller } = makeController({ yesBps: 5000, noBps: 5000 });
+    await expect(controller.price('C1')).rejects.toBeInstanceOf(BadRequestException);
   });
 });
