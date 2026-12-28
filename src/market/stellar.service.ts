@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { marketSpec, perpetualSpec, factorySpec, vaultSpec, mockRedstoneSpec } from './contracts';
 import { hermesPriceToCents } from './pyth-price';
+import { createRpcServer } from './rpc-server';
 import { sendingServer, TransactionRejectedError } from './sending-server';
 import { withSourceAccount } from './source-account-lock';
 import type { OnChainMarket } from './market.types';
@@ -280,7 +281,7 @@ export class StellarService {
     this.networkPassphrase = this.config.get<string>('stellarNetworkPassphrase')!;
     this.rpcUrl = this.config.get<string>('stellarRpcUrl')!;
     this.maxInclusionFee = this.config.get<number>('maxInclusionFeeStroops')!;
-    this.server = new rpc.Server(this.rpcUrl, { allowHttp: this.rpcUrl.startsWith('http://') });
+    this.server = createRpcServer(this.rpcUrl);
   }
 
   get oraclePublicKey(): string {
@@ -694,6 +695,7 @@ export class StellarService {
         rpcUrl: this.rpcUrl,
         allowHttp: this.rpcUrl.startsWith('http://'),
         publicKey: this.keypair.publicKey(),
+        server: this.server,
       }),
     );
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>

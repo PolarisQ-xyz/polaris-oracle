@@ -28,6 +28,7 @@ import type { ContractKind } from './dto/prepare-auth.dto';
 import { MarketRepository } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
 import { friendlySimulationError, isUsedNonce } from './relay-errors';
+import { createRpcServer } from './rpc-server';
 import { sendingServer } from './sending-server';
 import { SourceAccountBusyError, withSourceAccount } from './source-account-lock';
 
@@ -125,7 +126,7 @@ export class AuthRelayService {
     this.keypair = Keypair.fromSecret(secret);
     this.networkPassphrase = this.config.get<string>('stellarNetworkPassphrase') ?? Networks.TESTNET;
     const rpcUrl = this.config.get<string>('stellarRpcUrl')!;
-    this.server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
+    this.server = createRpcServer(rpcUrl);
   }
 
   /**
