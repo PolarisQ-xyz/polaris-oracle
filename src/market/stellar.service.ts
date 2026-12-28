@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { marketSpec, perpetualSpec, factorySpec, vaultSpec, mockRedstoneSpec } from './contracts';
 import { hermesPriceToCents } from './pyth-price';
+import { sendingServer, TransactionRejectedError } from './sending-server';
 import { withSourceAccount } from './source-account-lock';
 import type { OnChainMarket } from './market.types';
 import type { OnChainPerpetual } from './perpetual.types';
@@ -328,7 +329,7 @@ export class StellarService {
       allowHttp: this.rpcUrl.startsWith('http://'),
       publicKey: signer.publicKey(),
       signTransaction: signer as unknown as StellarContract.ClientOptions['signTransaction'],
-      server: this.server,
+      server: sendingServer(this.server),
     }) as unknown as StellarContract.Client & T;
   }
 
@@ -395,7 +396,9 @@ export class StellarService {
    * sequence number read while building is still the next one when sending.
    * `onSigned` gets the transaction hash before it is sent, so a caller that
    * persists it can always find out later what happened, even if the send
-   * itself times out after the network accepted it.
+   * itself times out after the network accepted it. Throws
+   * `TransactionRejectedError` if the transaction certainly had no effect;
+   * the SDK itself returns normally when one ends as FAILED.
    */
   private send<T>(
     label: string,
@@ -406,10 +409,27 @@ export class StellarService {
   ): Promise<StellarContract.SentTransaction<T>> {
     return withSourceAccount(signer.publicKey(), async () => {
       const tx = await this.withRpcRetry(label, contractId, build);
-      if (!onSigned) return tx.signAndSend();
-      await tx.sign();
-      onSigned(tx.signed!.hash().toString('hex'));
-      return tx.send();
+      try {
+        let sent: StellarContract.SentTransaction<T>;
+        if (onSigned) {
+          await tx.sign();
+          onSigned(tx.signed!.hash().toString('hex'));
+          sent = await tx.send();
+        } else {
+          sent = await tx.signAndSend();
+        }
+        if (sent.getTransactionResponse?.status === rpc.Api.GetTransactionStatus.FAILED) {
+          throw new TransactionRejectedError(
+            `${label} on ${contractId} failed on-chain (tx ${sent.sendTransactionResponse?.hash})`,
+          );
+        }
+        return sent;
+      } catch (err) {
+        if (err instanceof StellarContract.SentTransaction.Errors.SendFailed) {
+          throw new TransactionRejectedError(`${label} on ${contractId} was refused by the network: ${err.message}`);
+        }
+        throw err;
+      }
     });
   }
 
@@ -707,10 +727,15 @@ export class StellarService {
   async vaultRedeemFromMarket(
     vaultContractId: string,
     marketContractId: string,
+    onSigned?: (txHash: string) => void,
   ): Promise<{ txHash: string; amountStroops: bigint }> {
     const client = this.vaultClient(vaultContractId);
-    const sent = await this.send('redeem_from_market', vaultContractId, this.keypair, () =>
-      client.redeem_from_market({ admin: this.oraclePublicKey, market_id: marketContractId }),
+    const sent = await this.send(
+      'redeem_from_market',
+      vaultContractId,
+      this.keypair,
+      () => client.redeem_from_market({ admin: this.oraclePublicKey, market_id: marketContractId }),
+      onSigned,
     );
     const amountStroops = sent.result.unwrap();
     return { txHash: sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash ?? '', amountStroops };

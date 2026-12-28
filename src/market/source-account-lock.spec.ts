@@ -52,4 +52,36 @@ describe('withSourceAccount', () => {
     void withSourceAccount('GHUNG', () => new Promise(() => undefined), { maxHoldMs: 10 });
     await expect(withSourceAccount('GHUNG', async () => 'moved on')).resolves.toBe('moved on');
   });
+
+  describe('whose turn is next', () => {
+    /** Holds the account while `queue` lines up, then reports the order they ran in. */
+    async function order(first: string | undefined, queue: [name: string, group: string | undefined][]): Promise<string[]> {
+      const ran: string[] = [];
+      let finish!: () => void;
+      const holder = withSourceAccount('GQ', () => new Promise<void>((r) => (finish = r)), { group: first });
+      const jobs = queue.map(([name, group]) => withSourceAccount('GQ', async () => void ran.push(name), { group }));
+      await wait(1);
+      finish();
+      await Promise.all([holder, ...jobs]);
+      return ran;
+    }
+
+    it('a client with many trades queued delays another by one, not by all', async () => {
+      await expect(order('spam', [['s1', 'spam'], ['s2', 'spam'], ['s3', 'spam'], ['u1', 'user'], ['u2', 'user']])).resolves.toEqual([
+        'u1', 's1', 'u2', 's2', 's3',
+      ]);
+    });
+
+    it('settlement and vault calls go before every user', async () => {
+      await expect(order('a', [['a1', 'a'], ['b1', 'b'], ['settle', undefined], ['cancel', undefined]])).resolves.toEqual([
+        'settle', 'cancel', 'b1', 'a1',
+      ]);
+    });
+
+    it('forgets the queue once idle, so it cannot grow for ever', async () => {
+      await order('a', [['b', 'b']]);
+      // 'a' went first last time and would lose the tie if that were remembered.
+      await expect(order(undefined, [['a', 'a'], ['b', 'b']])).resolves.toEqual(['a', 'b']);
+    });
+  });
 });

@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { VaultRepository } from './vault.repository';
 import { VaultService } from './vault.service';
+import { TransactionRejectedError } from './sending-server';
 import type { MarketRepository } from './market.repository';
 import type { WatchedMarket } from './market.types';
 
@@ -161,7 +162,60 @@ describe('VaultService.sweep', () => {
   });
 });
 
+describe('a redemption that lands without its confirmation', () => {
+  function lostConfirmation() {
+    const ctx = setup([market('A')], { A: { status: 'ResolvedYes', pos: [SEED, 0n] } });
+    const real = ctx.stellar.vaultRedeemFromMarket.getMockImplementation()! as (...a: unknown[]) => Promise<unknown>;
+    ctx.stellar.vaultRedeemFromMarket.mockImplementation((async (v: string, id: string, onSigned: (h: string) => void) => {
+      onSigned('RTX');
+      await real(v, id);
+      throw new Error('poll failed');
+    }) as never);
+    return ctx;
+  }
+  const later = (ms: number) => jest.spyOn(Date, 'now').mockReturnValue(Date.now() + ms);
+  afterEach(() => jest.restoreAllMocks());
+
+  it('still funds the market waiting for it', async () => {
+    const { svc } = lostConfirmation();
+    await expect(svc.acquireSeed(V, 100, SEED)).resolves.toMatchObject({ amountStroops: SEED });
+  });
+
+  it('is counted as recovered on the next pass', async () => {
+    const { svc, repo, stellar } = lostConfirmation();
+    await svc.sweep();
+    expect(repo.getRedemption(V, 'A')).toMatchObject({ outcome: 'retry', tx_hash: 'RTX' });
+    stellar.transactionOutcome.mockResolvedValue('success');
+    later(300_000);
+    await svc.sweep();
+    expect(repo.getRedemption(V, 'A')).toMatchObject({ outcome: 'redeemed', tx_hash: 'RTX', amount_stroops: SEED.toString() });
+    expect(stellar.vaultRedeemFromMarket).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not repeated while it could still land', async () => {
+    const { svc, repo, stellar } = lostConfirmation();
+    await svc.sweep();
+    stellar.transactionOutcome.mockResolvedValue('pending');
+    later(300_000);
+    await svc.sweep();
+    expect(repo.getRedemption(V, 'A')).toMatchObject({ outcome: 'retry', tx_hash: 'RTX' });
+    expect(stellar.vaultRedeemFromMarket).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('VaultService.acquireSeed', () => {
+  it('a withdrawal the network refused is forgotten at once, so the next run can withdraw', async () => {
+    const { svc, repo, stellar } = setup([], {}, { balance: SEED });
+    stellar.vaultWithdraw.mockImplementationOnce(async (_v, _a, onSigned) => {
+      onSigned('BAD');
+      throw new TransactionRejectedError('txBadSeq');
+    });
+    await expect(svc.acquireSeed(V, 100, SEED)).rejects.toThrow('txBadSeq');
+    expect(repo.getSeed(100)).toBeUndefined();
+    await expect(svc.acquireSeed(V, 100, SEED)).resolves.toMatchObject({ txHash: 'WTX' });
+    expect(stellar.transactionOutcome).not.toHaveBeenCalled();
+  });
+
   it('refills a dry vault from finalized markets, only as far as needed, then withdraws', async () => {
     const chain = Object.fromEntries(
       ['A', 'B', 'C'].map((id) => [id, { status: 'ResolvedYes', pos: [600_000_000n, 0n] as [bigint, bigint] }]),

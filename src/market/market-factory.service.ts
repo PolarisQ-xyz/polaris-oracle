@@ -166,13 +166,8 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const adopted = await this.adoptUnfinishedMarket(entry);
+    const adopted = await this.adoptUnfinishedMarket(entry, vaultContract);
     if (adopted) return adopted;
-
-    const strikePriceCents = await this.fetchStrikePriceCents(entry, reflectorContract);
-    const now = Math.floor(Date.now() / 1000);
-    const expiry = now + this.config.get<number>('marketFactoryExpirySecs')!;
-    const gracePeriodSecs = this.config.get<number>('marketFactoryGracePeriodSecs')!;
 
     // Money before deploy: if the vault is short (even after redeeming
     // finalized markets) this throws and nothing is deployed. If a deploy
@@ -183,6 +178,13 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       BigInt(this.config.get<string>('marketFactoryInitialLiquidityStroops')!),
     );
     const initialLiquidityStroops = seed.amountStroops;
+
+    // After the money, which can take minutes to redeem: the market must
+    // open at the current price and for its full lifetime.
+    const strikePriceCents = await this.fetchStrikePriceCents(entry, reflectorContract);
+    const now = Math.floor(Date.now() / 1000);
+    const expiry = now + this.config.get<number>('marketFactoryExpirySecs')!;
+    const gracePeriodSecs = this.config.get<number>('marketFactoryGracePeriodSecs')!;
 
     const { contractId } = await this.stellar.deployMarket(
       {
@@ -214,22 +216,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       gracePeriodSecs,
       feedId: entry.feedId,
     });
-    this.vault.releaseSeed(entry.feedId);
-
-    // Best-effort admin-dashboard logging, once the market that withdrawal
-    // actually funded is known — see AdminActivityRepository's doc comment:
-    // a read-side cache, a dropped row here is not worth failing a
-    // successful factory run over.
-    try {
-      this.activity.recordVaultFlow({
-        vaultContractId: vaultContract,
-        amountStroops: initialLiquidityStroops.toString(),
-        marketContractId: contractId,
-        txHash: seed.txHash,
-      });
-    } catch (err) {
-      this.logger.warn(`failed to record admin-activity vault_flow for ${contractId}: ${(err as Error).message}`);
-    }
+    this.spendSeed(vaultContract, entry.feedId, contractId);
 
     this.logger.log(`factory created market ${contractId} for ${entry.symbol} (strike ${strikePriceCents}c)`);
     return { contractId, strikePriceCents };
@@ -243,12 +230,13 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
    */
   private async adoptUnfinishedMarket(
     entry: FeedCatalogEntry,
+    vaultContract: string,
   ): Promise<{ contractId: string; strikePriceCents: bigint } | undefined> {
     const contractId = this.vault.getSeed(entry.feedId)?.market_contract_id;
     if (!contractId) return undefined;
 
     if (this.repo.getById(contractId)) {
-      this.vault.releaseSeed(entry.feedId); // crashed between `watch` and `releaseSeed`
+      this.spendSeed(vaultContract, entry.feedId, contractId); // crashed between `watch` and `spendSeed`
       return undefined;
     }
     if (!(await this.stellar.isMarketInitialized(contractId))) {
@@ -263,9 +251,28 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
       gracePeriodSecs: Number(state.gracePeriod),
       feedId: state.feedId,
     });
-    this.vault.releaseSeed(entry.feedId);
+    this.spendSeed(vaultContract, entry.feedId, contractId);
     this.logger.warn(`factory adopted ${contractId} for ${entry.symbol}, deployed by an earlier attempt that did not finish`);
     return { contractId, strikePriceCents: BigInt(state.strikePrice) };
+  }
+
+  /** The feed's seed is now `marketContractId`'s liquidity: moves it from "outstanding" to the admin dashboard's withdrawal history. */
+  private spendSeed(vaultContractId: string, feedId: number, marketContractId: string): void {
+    const seed = this.vault.getSeed(feedId);
+    this.vault.releaseSeed(feedId);
+    if (!seed) return;
+    // Best-effort, see AdminActivityRepository's doc comment: a dropped
+    // history row is not worth failing a successful factory run over.
+    try {
+      this.activity.recordVaultFlow({
+        vaultContractId,
+        amountStroops: seed.amount_stroops,
+        marketContractId,
+        txHash: seed.tx_hash ?? '',
+      });
+    } catch (err) {
+      this.logger.warn(`failed to record admin-activity vault_flow for ${marketContractId}: ${(err as Error).message}`);
+    }
   }
 
   /**

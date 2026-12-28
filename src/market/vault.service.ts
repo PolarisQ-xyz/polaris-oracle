@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MarketRepository } from './market.repository';
+import { TransactionRejectedError } from './sending-server';
 import { StellarService } from './stellar.service';
 import { VaultRepository, type VaultSeedRow } from './vault.repository';
 import type { OnChainMarket, WatchedMarket } from './market.types';
@@ -94,9 +95,10 @@ export class VaultService {
         this.repo.markSeedHeld(feedId);
         return { amountStroops: amount, txHash };
       } catch (err) {
-        // Without a hash nothing was ever sent. With one, it may have
-        // landed anyway: keep the row and let the next attempt ask the chain.
-        if (!this.repo.getSeed(feedId)?.tx_hash) this.repo.deleteSeed(feedId);
+        // Without a hash nothing was ever sent, and a rejected transaction
+        // moved nothing. Otherwise it may have landed anyway: keep the row
+        // and let the next attempt ask the chain.
+        if (err instanceof TransactionRejectedError || !this.repo.getSeed(feedId)?.tx_hash) this.repo.deleteSeed(feedId);
         throw err;
       }
     });
@@ -131,12 +133,15 @@ export class VaultService {
     let balance = await this.stellar.vaultBalance(vaultId);
     if (balance >= amount) return;
 
+    const due = this.dueMarkets(vaultId);
     let recovered = 0n;
-    for (const m of this.dueMarkets(vaultId)) {
+    for (const m of due) {
       recovered += await this.redeemOne(vaultId, m);
       if (balance + recovered >= amount) break;
     }
-    if (recovered > 0n) balance = await this.stellar.vaultBalance(vaultId);
+    // Even if nothing was reported recovered: a redemption can land without
+    // its confirmation reaching us.
+    if (due.length > 0) balance = await this.stellar.vaultBalance(vaultId);
     if (balance < amount) {
       throw new Error(
         `vault ${vaultId} holds ${xlm(balance)} but a new market needs ${xlm(amount)}, and no finalized market has enough left to redeem. Deposit XLM into the vault.`,
@@ -156,10 +161,25 @@ export class VaultService {
   /** Returns the stroops recovered. Never throws: a failure is recorded for a later retry so the next market still gets its turn. */
   private async redeemOne(vaultId: string, m: WatchedMarket): Promise<bigint> {
     const marketId = m.contractId;
+    /** A redemption that was sent and may have landed. */
+    let sent: { txHash: string; amountStroops: bigint } | undefined;
     try {
       // Another pass may have finished this one while we were queued.
       const done = this.repo.getRedemption(vaultId, marketId);
       if (done && done.outcome !== 'retry') return 0n;
+
+      if (done?.tx_hash) {
+        const earlier = { txHash: done.tx_hash, amountStroops: BigInt(done.amount_stroops ?? 0) };
+        sent = earlier;
+        const outcome = await this.stellar.transactionOutcome(done.tx_hash, done.updated_at);
+        if (outcome === 'pending') throw new Error(`redeem ${done.tx_hash} is not confirmed yet`);
+        sent = undefined;
+        if (outcome === 'success') {
+          this.repo.saveRedemption({ vaultId, marketId, outcome: 'redeemed', ...earlier });
+          this.logger.log(`vault redeemed ${xlm(earlier.amountStroops)} from ${marketId} in tx ${earlier.txHash}, confirmed late`);
+          return 0n; // already part of any balance read since
+        }
+      }
 
       const state = await this.stellar.getMarketState(marketId);
       if (state.status === 'Open') throw new Error('market still reads as open on-chain');
@@ -174,11 +194,14 @@ export class VaultService {
         return 0n;
       }
 
-      const { txHash, amountStroops } = await this.stellar.vaultRedeemFromMarket(vaultId, marketId);
+      const { txHash, amountStroops } = await this.stellar.vaultRedeemFromMarket(vaultId, marketId, (hash) => {
+        sent = { txHash: hash, amountStroops: payout };
+      });
       this.repo.saveRedemption({ vaultId, marketId, outcome: 'redeemed', amountStroops, txHash });
       this.logger.log(`vault redeemed ${xlm(amountStroops)} from ${marketId} in tx ${txHash}`);
       return amountStroops;
     } catch (err) {
+      if (err instanceof TransactionRejectedError) sent = undefined;
       const message = (err as Error).message.split('\n')[0].slice(0, 300);
       const attempts = this.repo.getRedemption(vaultId, marketId)?.attempts ?? 0;
       const delay = Math.min(RETRY_BASE_MS * 2 ** Math.min(attempts, 20), RETRY_MAX_MS);
@@ -186,6 +209,7 @@ export class VaultService {
         vaultId,
         marketId,
         outcome: 'retry',
+        ...sent,
         nextAttemptAt: Date.now() + delay,
         lastError: message,
       });

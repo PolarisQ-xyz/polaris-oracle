@@ -353,8 +353,9 @@ describe('MarketFactoryService — a failed deploy never costs the vault twice',
     const vaultRepo = new VaultRepository(':memory:', config);
     const markets = makeMarkets();
     mockHermesFetch({ price: '10000000', expo: -8 });
-    const svc = makeFactory(makeRepo(existing), markets, stellar, config, new MarketEvents(), makeActivity(), vaultRepo);
-    return { svc, markets, vaultRepo };
+    const activity = makeActivity();
+    const svc = makeFactory(makeRepo(existing), markets, stellar, config, new MarketEvents(), activity, vaultRepo);
+    return { svc, markets, vaultRepo, activity };
   };
   const withdrawOk = () =>
     jest.fn(async (_v: string, _a: bigint, onSigned: (h: string) => void) => {
@@ -397,7 +398,7 @@ describe('MarketFactoryService — a failed deploy never costs the vault twice',
         .fn()
         .mockResolvedValue({ status: 'Open', strikePrice: '11', expiry: '2000000000', gracePeriod: '3600', feedId: 100 }),
     };
-    const { svc, markets, vaultRepo } = setup(stellar);
+    const { svc, markets, vaultRepo, activity } = setup(stellar);
     await svc.run();
     const second = await svc.run();
 
@@ -411,6 +412,27 @@ describe('MarketFactoryService — a failed deploy never costs the vault twice',
     });
     expect(stellar.deployMarket).toHaveBeenCalledTimes(1);
     expect(vaultRepo.listSeeds()).toEqual([]);
+    expect(activity.recordVaultFlow).toHaveBeenCalledWith({
+      vaultContractId: 'CVAULT', amountStroops: '1000000000', marketContractId: 'CLOST', txHash: 'WITHDRAWTX',
+    });
+  });
+
+  it('prices the market after the money is ready, however long that took', async () => {
+    const start = Date.now();
+    const stellar = {
+      vaultWithdraw: jest.fn(async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(start + 600_000);
+        mockHermesFetch({ price: '20000000', expo: -8 }); // the price doubles meanwhile
+        return 'WITHDRAWTX';
+      }),
+      deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEW', initTxHash: '' }),
+    };
+    const { svc } = setup(stellar);
+    await svc.run();
+    expect(stellar.deployMarket.mock.calls[0][0]).toMatchObject({
+      strikePriceCents: 20n,
+      expiry: BigInt(Math.floor((start + 600_000) / 1000) + 86_400),
+    });
   });
 
   it('redeploys with the same money when the earlier contract was never funded', async () => {

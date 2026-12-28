@@ -2,6 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { Keypair, contract, rpc } from '@stellar/stellar-sdk';
 import { StellarService } from './stellar.service';
 import { vaultSpec } from './contracts';
+import { TransactionRejectedError } from './sending-server';
 
 const execFile = jest.fn();
 jest.mock('node:child_process', () => ({ execFile: (...a: unknown[]) => execFile(...a) }));
@@ -43,6 +44,22 @@ describe('StellarService vault calls', () => {
       redeem_from_market: async () => ({ signAndSend: async () => ({ result: new contract.Err({ message: 'Unauthorized' }) }) }),
     });
     await expect(service.vaultRedeemFromMarket('CVAULT', MARKET)).rejects.toThrow('Unauthorized');
+  });
+
+  it.each([
+    ['ran and failed', async () => ({ sendTransactionResponse: { hash: 'H' }, getTransactionResponse: { status: 'FAILED' } })],
+    ['was refused', async () => Promise.reject(new contract.SentTransaction.Errors.SendFailed('txBadSeq'))],
+  ])('a settlement that %s is an error, not a success', async (_name, signAndSend) => {
+    const { service } = makeService();
+    (service as any).marketClient = () => ({ settle_via_reflector: async () => ({ signAndSend }) });
+    await expect(service.settleViaReflector(MARKET)).rejects.toBeInstanceOf(TransactionRejectedError);
+  });
+
+  it('any other send error stays undecided', async () => {
+    const { service } = makeService();
+    const lost = new Error('timed out');
+    (service as any).marketClient = () => ({ cancel: async () => ({ signAndSend: () => Promise.reject(lost) }) });
+    await expect(service.cancel(MARKET)).rejects.toBe(lost);
   });
 
   it('withdraws to the account that pays for the deploy, reporting the hash before sending', async () => {
