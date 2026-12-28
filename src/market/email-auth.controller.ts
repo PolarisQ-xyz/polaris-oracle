@@ -138,6 +138,9 @@ export class EmailAuthController {
       // SameSite=None+Secure; same-site dev (localhost:3000 -> :3001) works
       // fine with Lax and doesn't need `Secure` over plain http.
       sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
+      // Keeps a session from the main site out of `/embed` frames on other
+      // sites, which could otherwise trick a signed-in user into trading.
+      partitioned: isProd,
       maxAge: this.config.get<number>('sessionTtlSecs')! * 1000,
       path: '/',
     };
