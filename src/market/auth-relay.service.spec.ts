@@ -25,6 +25,7 @@ function makeRelay(opts: { markets?: string[]; perpetuals?: string[] } = {}) {
         oracleSecretKey: Keypair.random().secret(),
         stellarNetworkPassphrase: Networks.TESTNET,
         stellarRpcUrl: 'http://127.0.0.1:1',
+        maxInclusionFeeStroops: 5000,
       })[key],
   };
   const markets = { getById: (id: string) => (opts.markets ?? []).includes(id) ? { contractId: id } : undefined };
@@ -75,8 +76,17 @@ describe('AuthRelayService contract allowlist', () => {
   it('lets a tracked market through to simulation', async () => {
     const { relay, getAccount } = makeRelay({ markets: [MARKET_ID] });
     await expect(relay.prepare(WALLET, MARKET_ID, 'buy', { prediction: 'Yes', collateral_amount: '1000', min_shares_out: '0' }))
-      .rejects.toBe(RPC_REACHED);
-    expect(getAccount).toHaveBeenCalledTimes(1);
+      .rejects.toMatchObject({ status: 503, message: expect.stringMatching(/was not sent/) });
+    expect(getAccount).toHaveBeenCalledTimes(3); // a failed read is retried
+  });
+
+  it('one dropped connection does not fail a trade', async () => {
+    const { relay, getAccount } = makeRelay({ markets: [MARKET_ID] });
+    getAccount.mockRejectedValueOnce(RPC_REACHED).mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+    const simulate = jest.fn().mockResolvedValue({ error: 'HostError: Error(Contract, #9)', events: [] });
+    (relay as unknown as { server: Record<string, jest.Mock> }).server.simulateTransaction = simulate;
+    await expect(relay.prepare(WALLET, MARKET_ID, 'redeem', {})).rejects.toMatchObject({ status: 400 });
+    expect(simulate.mock.calls[0][0].fee).toBe('5000');
   });
 
   it('lets a tracked perpetual through even when the client omits contractKind (older frontends)', () => {

@@ -10,7 +10,6 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import {
-  BASE_FEE,
   Contract,
   Keypair,
   Networks,
@@ -35,6 +34,8 @@ import { SourceAccountBusyError, withSourceAccount } from './source-account-lock
 /** Long enough for a few queued transactions, short enough that the user's signature (~10 minutes) is still good. */
 const SPONSOR_MAX_WAIT_MS = 60_000;
 const NOT_SENT = 'The network is busy and your transaction was not sent. Please try again.';
+const READ_ATTEMPTS = 3;
+const READ_RETRY_DELAY_MS = 500;
 /** How many recent submits are remembered, to answer a re-sent one with the first one's result. */
 const MAX_REMEMBERED_SUBMITS = 1_000;
 
@@ -159,7 +160,7 @@ export class AuthRelayService {
     const op = new Contract(contractId).call(functionName, ...scArgs);
 
     const tx = await this.buildTx(op, 120);
-    const sim = await this.server.simulateTransaction(tx);
+    const sim = await this.read('simulate', () => this.server.simulateTransaction(tx));
     if (rpc.Api.isSimulationError(sim)) {
       throw this.simulationFailure(sim, contractId, functionName, walletAddress);
     }
@@ -179,7 +180,7 @@ export class AuthRelayService {
       );
     }
 
-    const latestLedger = await this.server.getLatestLedger();
+    const latestLedger = await this.read('getLatestLedger', () => this.server.getLatestLedger());
     const validUntilLedgerSeq = latestLedger.sequence + 120; // ~10 minutes at 5s/ledger
 
     const preimage = buildAuthorizationEntryPreimage(match, validUntilLedgerSeq, this.networkPassphrase);
@@ -267,7 +268,8 @@ export class AuthRelayService {
 
     // Simulated before queueing, so a bad signature or a trade that can't
     // succeed never takes a turn from anyone else.
-    const sim = await this.server.simulateTransaction(await this.buildTx(op, 60));
+    const draft = await this.buildTx(op, 60);
+    const sim = await this.read('simulate', () => this.server.simulateTransaction(draft));
     if (rpc.Api.isSimulationError(sim)) {
       throw this.simulationFailure(sim, contractId, functionName, walletAddress);
     }
@@ -294,10 +296,23 @@ export class AuthRelayService {
     return { txHash, walletAddress };
   }
 
+  /** For calls made before anything is sent, so they are safe to repeat and "not sent" is true if they keep failing. */
+  private async read<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        this.logger.warn(`${label} failed (attempt ${attempt}/${READ_ATTEMPTS}): ${(err as Error).message}`);
+        if (attempt === READ_ATTEMPTS) throw new ServiceUnavailableException(NOT_SENT);
+        await new Promise((resolve) => setTimeout(resolve, READ_RETRY_DELAY_MS));
+      }
+    }
+  }
+
   private async buildTx(op: xdr.Operation, timeoutSecs: number) {
-    const sourceAccount = await this.server.getAccount(this.keypair.publicKey());
+    const sourceAccount = await this.read('getAccount', () => this.server.getAccount(this.keypair.publicKey()));
     return new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
+      fee: String(this.config.get<number>('maxInclusionFeeStroops')!),
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(op)

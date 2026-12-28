@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { Keypair, contract, rpc } from '@stellar/stellar-sdk';
+import { Account, Keypair, contract, rpc } from '@stellar/stellar-sdk';
 import { StellarService } from './stellar.service';
 import { vaultSpec } from './contracts';
 import { TransactionRejectedError } from './sending-server';
@@ -17,6 +17,7 @@ function makeService(deployerSecretKey?: string) {
     stellarNetwork: 'testnet',
     stellarNetworkPassphrase: 'Test SDF Network ; September 2015',
     stellarRpcUrl: 'http://127.0.0.1:1',
+    maxInclusionFeeStroops: 5000,
   };
   const service = new StellarService({ get: (k: string) => values[k] } as unknown as ConfigService);
   return { service, oracleSecretKey };
@@ -95,6 +96,25 @@ describe('StellarService vault calls', () => {
     await expect(ask({ status: S.NOT_FOUND, oldestLedgerCloseTime: oldest(24 * HOUR) }, now - 1000)).resolves.toBe('pending');
     await expect(ask({ status: S.NOT_FOUND, oldestLedgerCloseTime: oldest(24 * HOUR) }, now - HOUR)).resolves.toBe('failed');
     await expect(ask({ status: S.NOT_FOUND, oldestLedgerCloseTime: oldest(HOUR) }, now - 2 * HOUR)).resolves.toBe('unknown');
+  });
+});
+
+describe('inclusion fee', () => {
+  it('is bid on contract calls', async () => {
+    const { service } = makeService();
+    (service.server as any).getAccount = async () => new Account(service.oraclePublicKey, '1');
+    const simulate = jest.fn().mockRejectedValue(new Error('stop here'));
+    (service.server as any).simulateTransaction = simulate;
+    (service as any).withRpcRetry = (_l: string, _c: string, fn: () => unknown) => fn();
+    await expect(service.cancel(MARKET)).rejects.toThrow('stop here');
+    expect(simulate.mock.calls[0][0].fee).toBe('5000');
+  });
+
+  it('is bid on CLI deploys', async () => {
+    const { service } = makeService();
+    execFile.mockImplementationOnce((_cmd, _args, _opts, cb) => cb(Object.assign(new Error('x'), { stderr: 'Error(Contract, #3)' })));
+    await expect(service.deployMarket({} as never)).rejects.toThrow();
+    expect(execFile.mock.calls.at(-1)![2].env).toMatchObject({ STELLAR_INCLUSION_FEE: '5000', PATH: process.env.PATH });
   });
 });
 

@@ -27,6 +27,12 @@ export interface AppConfig {
   /** Limits on POST /wallets/deploy, per client IP and across all of them — see WalletDeployRateLimiter. */
   walletDeployMaxPerHour: number;
   walletDeployGlobalMaxPerHour: number;
+  /**
+   * The most this server bids, per transaction and on top of the resource
+   * fee, to be included in a ledger. Only the going rate is charged. At the
+   * network minimum (100), transactions are left out whenever it is busy.
+   */
+  maxInclusionFeeStroops: number;
   /** Per client IP, on POST /wallets/tx/prepare and /wallets/tx/submit. */
   relayPrepareMaxPerMinute: number;
   relaySubmitMaxPerMinute: number;
@@ -253,6 +259,7 @@ export default (): AppConfig => ({
   faucetMaxPerHour: limitFromEnv('FAUCET_MAX_PER_HOUR', 3),
   walletDeployMaxPerHour: limitFromEnv('WALLET_DEPLOY_MAX_PER_HOUR', 20),
   walletDeployGlobalMaxPerHour: limitFromEnv('WALLET_DEPLOY_GLOBAL_MAX_PER_HOUR', 200),
+  maxInclusionFeeStroops: Math.max(100, limitFromEnv('MAX_INCLUSION_FEE_STROOPS', 1_000_000)),
   relayPrepareMaxPerMinute: limitFromEnv('RELAY_PREPARE_MAX_PER_MINUTE', 60),
   relaySubmitMaxPerMinute: limitFromEnv('RELAY_SUBMIT_MAX_PER_MINUTE', 30),
   emailCodeMaxPerHourPerAddress: limitFromEnv('EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS', 5),

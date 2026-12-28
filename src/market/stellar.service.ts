@@ -265,6 +265,7 @@ export class StellarService {
   private readonly deployerSecretKey: string;
   readonly networkPassphrase: string;
   readonly rpcUrl: string;
+  private readonly maxInclusionFee: number;
 
   constructor(private readonly config: ConfigService) {
     const secret = this.config.get<string>('oracleSecretKey');
@@ -278,6 +279,7 @@ export class StellarService {
     this.deployerKeypair = Keypair.fromSecret(deployerSecret);
     this.networkPassphrase = this.config.get<string>('stellarNetworkPassphrase')!;
     this.rpcUrl = this.config.get<string>('stellarRpcUrl')!;
+    this.maxInclusionFee = this.config.get<number>('maxInclusionFeeStroops')!;
     this.server = new rpc.Server(this.rpcUrl, { allowHttp: this.rpcUrl.startsWith('http://') });
   }
 
@@ -322,6 +324,8 @@ export class StellarService {
    * at every call site.
    */
   private buildClient<T>(spec: StellarContract.Spec, contractId: string, signer: Keypair = this.keypair) {
+    // Not in the SDK's type for client options, but it passes them all on to each call.
+    const callDefaults: StellarContract.MethodOptions = { fee: String(this.maxInclusionFee) };
     return new StellarContract.Client(spec, {
       contractId,
       networkPassphrase: this.networkPassphrase,
@@ -330,6 +334,7 @@ export class StellarService {
       publicKey: signer.publicKey(),
       signTransaction: signer as unknown as StellarContract.ClientOptions['signTransaction'],
       server: sendingServer(this.server),
+      ...callDefaults,
     }) as unknown as StellarContract.Client & T;
   }
 
@@ -682,13 +687,15 @@ export class StellarService {
    * needed, `oraclePublicKey` is only the simulation's source account.
    */
   async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
-    const client = await StellarContract.Client.from({
-      contractId: tokenContractId,
-      networkPassphrase: this.networkPassphrase,
-      rpcUrl: this.rpcUrl,
-      allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: this.keypair.publicKey(),
-    });
+    const client = await this.withRpcRetry('spec', tokenContractId, () =>
+      StellarContract.Client.from({
+        contractId: tokenContractId,
+        networkPassphrase: this.networkPassphrase,
+        rpcUrl: this.rpcUrl,
+        allowHttp: this.rpcUrl.startsWith('http://'),
+        publicKey: this.keypair.publicKey(),
+      }),
+    );
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>
       (client as unknown as { balance(args: { id: string }): Promise<StellarContract.AssembledTransaction<bigint>> }).balance({
         id: holderAddress,
@@ -1032,7 +1039,10 @@ export class StellarService {
     for (let attempt = 1; ; attempt++) {
       try {
         return await withSourceAccount(this.deployerPublicKey, () =>
-          execFileAsync('stellar', args, { timeout: CLI_TIMEOUT_MS }),
+          execFileAsync('stellar', args, {
+            timeout: CLI_TIMEOUT_MS,
+            env: { ...process.env, STELLAR_INCLUSION_FEE: String(this.maxInclusionFee) },
+          }),
         );
       } catch (err) {
         const message = this.redact(cliErrorText(err));

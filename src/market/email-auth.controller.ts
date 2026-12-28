@@ -5,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpException,
+  Logger,
   Post,
   Req,
   Res,
@@ -12,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response } from 'express';
-import { EmailAuthService } from './email-auth.service';
+import { EmailAuthError, EmailAuthService } from './email-auth.service';
 import { TradeRecorder } from './trade-recorder.service';
 import { clientIp } from '../client-ip';
 import { RequestEmailCodeDto } from './dto/request-email-code.dto';
@@ -117,7 +118,9 @@ export class EmailAuthController {
 
 /** Keeps a deliberate status (503, 429) and turns everything else into a 400 with a message that is safe to show. */
 function toHttpException(err: unknown): HttpException {
-  return err instanceof HttpException ? err : new BadRequestException(messageOf(err));
+  if (err instanceof HttpException) return err;
+  if (!(err instanceof EmailAuthError)) new Logger(EmailAuthController.name).error(`unexpected error: ${(err as Error)?.stack ?? err}`);
+  return new BadRequestException(messageOf(err));
 }
 
 function readCookie(req: Request, name: string): string | undefined {

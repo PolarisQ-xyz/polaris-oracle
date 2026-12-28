@@ -46,6 +46,7 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `WALLET_DEPLOY_GLOBAL_MAX_PER_HOUR` | `200`, across everyone |
 | `RELAY_PREPARE_MAX_PER_MINUTE` | `60`, per client IP |
 | `RELAY_SUBMIT_MAX_PER_MINUTE` | `30`, per client IP |
+| `MAX_INCLUSION_FEE_STROOPS` | `1000000` (0.1 XLM). Most to bid per transaction; only the going rate is charged. If transactions time out while the network is busy, raise it. |
 | `EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS` | `5` |
 | `EMAIL_CODE_MAX_PER_HOUR_PER_CLIENT` | `10`, per client IP |
 | `EMAIL_CODE_GLOBAL_MAX_PER_HOUR` | `100`, across everyone. Keep within the Resend quota. |
