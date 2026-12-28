@@ -1,5 +1,14 @@
-import { BadRequestException, GatewayTimeoutException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  GatewayTimeoutException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
 import {
   BASE_FEE,
   Contract,
@@ -19,12 +28,30 @@ import { buildSponsoredCallArgs, type WireArgs } from './wire-args';
 import type { ContractKind } from './dto/prepare-auth.dto';
 import { MarketRepository } from './market.repository';
 import { PerpetualRepository } from './perpetual.repository';
-import { friendlySimulationError } from './relay-errors';
+import { friendlySimulationError, isUsedNonce } from './relay-errors';
+import { sendingServer } from './sending-server';
 import { SourceAccountBusyError, withSourceAccount } from './source-account-lock';
 
 /** Long enough for a few queued transactions, short enough that the user's signature (~10 minutes) is still good. */
 const SPONSOR_MAX_WAIT_MS = 60_000;
 const NOT_SENT = 'The network is busy and your transaction was not sent. Please try again.';
+/** How many recent submits are remembered, to answer a re-sent one with the first one's result. */
+const MAX_REMEMBERED_SUBMITS = 1_000;
+
+/** Sent, but not confirmed in time. It may still land, so this must not read as a failure to retry. */
+export class UnconfirmedTransactionException extends GatewayTimeoutException {
+  constructor(
+    readonly txHash: string,
+    readonly walletAddress: string,
+  ) {
+    super(`Your transaction was sent but is not confirmed yet. Check your positions before trying again. (tx ${txHash})`);
+  }
+}
+
+export interface SubmitResult {
+  txHash: string;
+  walletAddress: string;
+}
 
 /** `polaris-market`/`polaris-perpetual` share every sponsorable function's
  * name and shape (see `polaris-contracts/README.md`'s "The perpetual
@@ -79,6 +106,9 @@ export interface WebAuthnAssertion {
 export class AuthRelayService {
   private readonly logger = new Logger(AuthRelayService.name);
   private readonly server: rpc.Server;
+  private readonly submits = new Map<string, Promise<SubmitResult>>();
+  /** Wallets with a trade under way. */
+  private readonly trading = new Set<string>();
   private readonly keypair: Keypair;
   private readonly networkPassphrase: string;
 
@@ -162,7 +192,15 @@ export class AuthRelayService {
     };
   }
 
-  async submit(
+  /**
+   * `client` is whoever should share one place in the queue for the sponsor
+   * account, normally an IP address; see `withSourceAccount`.
+   *
+   * Browsers and proxies can silently re-send a POST whose connection
+   * dropped. The signed entry's nonce already stops a second trade; this
+   * makes the repeat's answer truthful too, by giving it the first one's.
+   */
+  submit(
     contractId: string,
     functionName: string,
     wireArgs: WireArgs,
@@ -170,7 +208,34 @@ export class AuthRelayService {
     validUntilLedgerSeq: number,
     assertion: WebAuthnAssertion,
     contractKind?: ContractKind,
-  ): Promise<{ txHash: string; walletAddress: string }> {
+    client?: string,
+  ): Promise<SubmitResult> {
+    const key = createHash('sha256')
+      .update(JSON.stringify([contractId, functionName, wireArgs, entryXdr, validUntilLedgerSeq, assertion]))
+      .digest('hex');
+    const earlier = this.submits.get(key);
+    if (earlier) return earlier;
+
+    const result = this.submitOnce(contractId, functionName, wireArgs, entryXdr, validUntilLedgerSeq, assertion, contractKind, client);
+    this.submits.set(key, result);
+    if (this.submits.size > MAX_REMEMBERED_SUBMITS) this.submits.delete(this.submits.keys().next().value!);
+    result.catch((err: unknown) => {
+      // Nothing landed, so running it again is safe and may work.
+      if (!(err instanceof GatewayTimeoutException)) this.submits.delete(key);
+    });
+    return result;
+  }
+
+  private async submitOnce(
+    contractId: string,
+    functionName: string,
+    wireArgs: WireArgs,
+    entryXdr: string,
+    validUntilLedgerSeq: number,
+    assertion: WebAuthnAssertion,
+    contractKind: ContractKind | undefined,
+    client: string | undefined,
+  ): Promise<SubmitResult> {
     this.assertSponsorableContract(contractId, contractKind);
     let unsignedEntry: xdr.SorobanAuthorizationEntry;
     try {
@@ -207,17 +272,25 @@ export class AuthRelayService {
       throw this.simulationFailure(sim, contractId, functionName, walletAddress);
     }
 
+    // Only checked now that the simulation has verified the signature:
+    // otherwise anyone could keep someone else's wallet busy.
+    if (this.trading.has(walletAddress)) {
+      throw new HttpException('Your previous trade is still going through. Please wait for it to finish.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    this.trading.add(walletAddress);
+
     // The sponsor account also settles markets, moves vault money and pays
     // for every other user's trade; see `withSourceAccount`.
     const label = `${functionName} on ${contractId}`;
-    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op, sim, label), {
+    const txHash = await withSourceAccount(this.keypair.publicKey(), () => this.sponsorAndSend(op, sim, label, walletAddress), {
       maxWaitMs: SPONSOR_MAX_WAIT_MS,
+      group: client ?? walletAddress,
     }).catch((err: unknown) => {
       if (err instanceof SourceAccountBusyError) {
         throw new ServiceUnavailableException(NOT_SENT);
       }
       throw err;
-    });
+    }).finally(() => this.trading.delete(walletAddress));
     return { txHash, walletAddress };
   }
 
@@ -236,14 +309,22 @@ export class AuthRelayService {
     op: xdr.Operation,
     sim: rpc.Api.SimulateTransactionSuccessResponse,
     label: string,
+    walletAddress: string,
   ): Promise<string> {
     // Built here, inside the lock, for a current sequence number. The
     // simulation doesn't depend on it, so it doesn't need repeating.
     const tx = rpc.assembleTransaction(await this.buildTx(op, 60), sim).build();
     tx.sign(this.keypair);
 
-    const sendRes = await this.server.sendTransaction(tx);
-    if (sendRes.status === 'ERROR' || sendRes.status === 'TRY_AGAIN_LATER') {
+    const txHash = tx.hash().toString('hex');
+    const sendRes = await sendingServer(this.server)
+      .sendTransaction(tx)
+      .catch((err: unknown) => {
+        // No answer to any attempt, but one may still have arrived.
+        this.logger.warn(`${label}: sending ${txHash} got no answer: ${(err as Error).message}`);
+        return undefined;
+      });
+    if (sendRes?.status === 'ERROR' || sendRes?.status === 'TRY_AGAIN_LATER') {
       this.logger.error(
         `${label}: network answered ${sendRes.status}: ${JSON.stringify(sendRes.errorResult)}`,
       );
@@ -252,22 +333,25 @@ export class AuthRelayService {
 
     let finalRes: rpc.Api.GetTransactionResponse;
     try {
-      finalRes = await this.pollTransaction(sendRes.hash);
+      finalRes = await this.pollTransaction(txHash);
     } catch (err) {
       this.logger.error(`${label}: ${(err as Error).message}`);
-      // It may still land, so this must not read as a failure to retry.
-      throw new GatewayTimeoutException(
-        `Your transaction was sent but is not confirmed yet. Check your positions before trying again. (tx ${sendRes.hash})`,
-      );
+      throw new UnconfirmedTransactionException(txHash, walletAddress);
     }
     if (finalRes.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
-      this.logger.error(`${label}: transaction ${sendRes.hash} ended as ${finalRes.status}`);
+      this.logger.error(`${label}: transaction ${txHash} ended as ${finalRes.status}`);
       throw new BadRequestException(
         'Your transaction failed on the network and your funds have not moved. The price may have changed, please try again.',
       );
     }
 
-    return sendRes.hash;
+    return txHash;
+  }
+
+  /** Whether an unconfirmed transaction went through after all. It can no longer land by the time this gives up. */
+  async landedLate(txHash: string): Promise<boolean> {
+    const res = await this.pollTransaction(txHash, 12, 10_000).catch(() => undefined);
+    return res?.status === rpc.Api.GetTransactionStatus.SUCCESS;
   }
 
   /** Logs the raw host error and returns one written for the user. */
@@ -276,8 +360,11 @@ export class AuthRelayService {
     contractId: string,
     functionName: string,
     walletAddress: string,
-  ): BadRequestException {
+  ): HttpException {
     this.logger.warn(`${functionName} on ${contractId} for ${walletAddress} failed simulation: ${sim.error}`);
+    if (isUsedNonce(sim.error)) {
+      return new GatewayTimeoutException('This trade was already sent and may have gone through. Check your positions before trying again.');
+    }
     const spec = this.perpetuals.getById(contractId) ? perpetualSpec : marketSpec;
     return new BadRequestException(friendlySimulationError(sim, { contractId, walletAddress, spec }));
   }

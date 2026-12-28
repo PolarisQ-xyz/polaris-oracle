@@ -2,7 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import { EmailAuthService } from './email-auth.service';
 import { EmailAuthRepository } from './email-auth.repository';
-import { ConsoleEmailSender } from './email-sender';
+import { ConsoleEmailSender, EmailDeliveryUnknownError, ResendEmailSender } from './email-sender';
 import { encryptAtRest } from './email-crypto';
 import { generateP256Keypair } from './email-wallet-signer';
 
@@ -14,6 +14,7 @@ function config(overrides: Record<string, unknown> = {}): ConfigService {
   const values: Record<string, unknown> = {
     emailLoginEnabled: true,
     emailCodeMaxPerHourPerAddress: 5,
+    emailCodeMaxPerHourPerClient: 100,
     emailCodeGlobalMaxPerHour: 100,
     relaySubmitMaxPerMinute: 30,
     emailCodeResendCooldownSecs: 60,
@@ -160,7 +161,7 @@ describe('EmailAuthService with a real database', () => {
 
   it('answers 503 and does nothing when email login is off', async () => {
     const { svc, repo, sender } = setup({ emailLoginEnabled: false });
-    expect(await status(svc.requestCode(email))).toBe(503);
+    expect(await status(svc.requestCode(email, 'IP'))).toBe(503);
     expect(await status(svc.verifyCode(email, '123456'))).toBe(503);
     expect(sender.send).not.toHaveBeenCalled();
     expect(repo.getCode(email)).toBeUndefined();
@@ -169,24 +170,57 @@ describe('EmailAuthService with a real database', () => {
   it('a failed send leaves no cooldown behind, so the user can retry at once', async () => {
     const { svc, sender, codes } = setup();
     sender.send.mockRejectedValueOnce(new Error('provider down'));
-    expect(await status(svc.requestCode(email))).toBe(503);
-    expect(await status(svc.requestCode(email))).toBe(200);
+    expect(await status(svc.requestCode(email, 'IP'))).toBe(503);
+    expect(await status(svc.requestCode(email, 'IP'))).toBe(200);
     expect(codes).toHaveLength(1);
-    expect(await status(svc.requestCode(email))).toMatch(/Please wait/);
+    expect(await status(svc.requestCode(email, 'IP'))).toMatch(/Please wait/);
   });
 
   it('caps codes per address and in total', async () => {
     const perAddress = setup({ emailCodeResendCooldownSecs: 0, emailCodeMaxPerHourPerAddress: 2 });
-    expect(await status(perAddress.svc.requestCode(email))).toBe(200);
-    expect(await status(perAddress.svc.requestCode(' USER@example.com '))).toBe(200);
-    expect(await status(perAddress.svc.requestCode(email))).toBe(429);
-    expect(await status(perAddress.svc.requestCode('other@example.com'))).toBe(200);
+    expect(await status(perAddress.svc.requestCode(email, 'IP'))).toBe(200);
+    expect(await status(perAddress.svc.requestCode(' USER@example.com ', 'IP'))).toBe(200);
+    expect(await status(perAddress.svc.requestCode(email, 'IP'))).toBe(429);
+    expect(await status(perAddress.svc.requestCode('other@example.com', 'IP'))).toBe(200);
 
     const total = setup({ emailCodeGlobalMaxPerHour: 2 });
     for (const [who, want] of [['a@x.io', 200], ['b@x.io', 200], ['c@x.io', 429]] as const) {
-      expect(await status(total.svc.requestCode(who))).toBe(want);
+      expect(await status(total.svc.requestCode(who, 'IP'))).toBe(want);
     }
     expect(total.sender.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('one client cannot use up everyone else\'s codes', async () => {
+    const { svc } = setup({ emailCodeMaxPerHourPerClient: 2, emailCodeGlobalMaxPerHour: 3 });
+    const asked = [];
+    for (let i = 0; i < 5; i++) asked.push(await status(svc.requestCode(`fake${i}@x.io`, 'ATTACKER')));
+    expect(asked).toEqual([200, 200, 429, 429, 429]);
+    expect(await status(svc.requestCode(email, 'IP'))).toBe(200);
+  });
+
+  it('a code whose delivery is uncertain still works when it arrives', async () => {
+    const { svc, sender, codes } = setup();
+    const record = sender.send.getMockImplementation() as (...a: unknown[]) => Promise<void>;
+    sender.send.mockImplementationOnce((async (...a: unknown[]) => {
+      await record(...a);
+      throw new EmailDeliveryUnknownError('timeout');
+    }) as never);
+    expect(await status(svc.requestCode(email, 'IP'))).toBe(200);
+    expect(await status(svc.verifyCode(email, codes[0]))).toBe(200);
+  });
+
+  it('tells a refused email from one with no answer', async () => {
+    const resend = new ResendEmailSender(config({ resendApiKey: 'k', emailFrom: 'f' }));
+    const fetchMock = jest.spyOn(global, 'fetch');
+    try {
+      fetchMock.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+      await expect(resend.send('a', 'b', 'c')).rejects.toBeInstanceOf(EmailDeliveryUnknownError);
+      fetchMock.mockResolvedValueOnce(new Response('no', { status: 422 }));
+      jest.spyOn((resend as any).logger, 'error').mockImplementation(() => undefined);
+      await expect(resend.send('a', 'b', 'c')).rejects.not.toBeInstanceOf(EmailDeliveryUnknownError);
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 
   it('has the key stored before the deploy is sent', async () => {
@@ -195,7 +229,7 @@ describe('EmailAuthService with a real database', () => {
       expect(repo.getPendingKey(email)?.public_key_hex).toBe(pk.toString('hex'));
       return 'CWALLET';
     });
-    await svc.requestCode(email);
+    await svc.requestCode(email, 'IP');
     await svc.verifyCode(email, codes[0]);
     expect(repo.getWallet(email)).toMatchObject({ address: 'CWALLET', public_key_hex: pubOf(stellar.ensureWallet.mock.calls[0]) });
     expect(repo.getPendingKey(email)).toBeUndefined();
@@ -204,12 +238,12 @@ describe('EmailAuthService with a real database', () => {
   it('after a crash or failure mid-deploy, the next sign-in resumes with the same key', async () => {
     const { svc, restart, repo, stellar, codes } = setup({ emailCodeResendCooldownSecs: 0 });
     stellar.ensureWallet.mockRejectedValueOnce(new Error('timed out'));
-    await svc.requestCode(email);
+    await svc.requestCode(email, 'IP');
     expect(await status(svc.verifyCode(email, codes[0]))).toBe(503);
     expect(repo.getWallet(email)).toBeUndefined();
 
     const next = restart();
-    await next.requestCode(email);
+    await next.requestCode(email, 'IP');
     await next.verifyCode(email, codes[1]);
     expect(pubOf(stellar.ensureWallet.mock.calls[1])).toBe(pubOf(stellar.ensureWallet.mock.calls[0]));
     expect(repo.getWallet(email)?.address).toBe('CWALLET');
@@ -219,9 +253,9 @@ describe('EmailAuthService with a real database', () => {
     const { svc, stellar, codes } = setup({ emailCodeResendCooldownSecs: 0 });
     let deployed!: (address: string) => void;
     stellar.ensureWallet.mockReturnValue(new Promise((r) => (deployed = r)));
-    await svc.requestCode(email);
+    await svc.requestCode(email, 'IP');
     const first = svc.verifyCode(email, codes[0]);
-    await svc.requestCode(email);
+    await svc.requestCode(email, 'IP');
     const second = svc.verifyCode(email, codes[1]);
     deployed('CWALLET');
     expect((await first).address).toBe('CWALLET');
@@ -231,7 +265,7 @@ describe('EmailAuthService with a real database', () => {
 
   it('accepts a code only once', async () => {
     const { svc, codes } = setup();
-    await svc.requestCode(email);
+    await svc.requestCode(email, 'IP');
     const results = await Promise.all([1, 2].map(() => status(svc.verifyCode(email, codes[0]))));
     expect(results[0]).toBe(200);
     expect(results[1]).toMatch(/No code was requested/);
@@ -267,7 +301,7 @@ describe('EmailAuthService.trade', () => {
     const [a, b] = await Promise.all([buy(ID), buy(ID.toUpperCase())]);
     const c = await buy(ID);
     expect(relay.submit).toHaveBeenCalledTimes(1);
-    expect([a, b, c].map((r) => [r.txHash, r.repeated])).toEqual([['tx1', false], ['tx1', true], ['tx1', true]]);
+    expect([a, b, c].map((r) => r.txHash)).toEqual(['tx1', 'tx1', 'tx1']);
   });
 
   it('new ids, other users and callers without an id all trade', async () => {

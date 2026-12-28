@@ -6,7 +6,6 @@ import {
   Get,
   HttpException,
   HttpStatus,
-  Logger,
   NotFoundException,
   Post,
   Query,
@@ -20,8 +19,8 @@ import { SlidingWindowLimiter } from '../sliding-window-limiter';
 import { StellarService } from './stellar.service';
 import { AuthRelayService } from './auth-relay.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
-import { AdminActivityRepository, type WalletActionFunction } from './admin-activity.repository';
-import { feeBearingAmount } from './wire-args';
+import { AdminActivityRepository } from './admin-activity.repository';
+import { TradeRecorder } from './trade-recorder.service';
 import { CREDENTIAL_ID, DeployWalletDto, PUBLIC_KEY_HEX } from './dto/deploy-wallet.dto';
 import { PasskeyWalletRepository } from './passkey-wallet.repository';
 import { PerpetualRepository } from './perpetual.repository';
@@ -35,7 +34,6 @@ import { SubmitAuthDto } from './dto/submit-auth.dto';
  */
 @Controller('wallets')
 export class WalletController {
-  private readonly logger = new Logger(WalletController.name);
   /** `prepare` costs a few RPC reads; `submit` also spends this server's XLM on fees. `deploy` shares prepare's budget for the reads it does before its own, much lower, limit. */
   private readonly prepareLimiter: SlidingWindowLimiter;
   private readonly submitLimiter: SlidingWindowLimiter;
@@ -48,6 +46,7 @@ export class WalletController {
     private readonly activity: AdminActivityRepository,
     private readonly passkeys: PasskeyWalletRepository,
     private readonly perpetuals: PerpetualRepository,
+    private readonly recorder: TradeRecorder,
   ) {
     this.prepareLimiter = new SlidingWindowLimiter(config.get<number>('relayPrepareMaxPerMinute')!, 60_000);
     this.submitLimiter = new SlidingWindowLimiter(config.get<number>('relaySubmitMaxPerMinute')!, 60_000);
@@ -155,45 +154,27 @@ export class WalletController {
 
   @Post('tx/submit')
   async submit(@Req() req: Request, @Body() dto: SubmitAuthDto) {
-    this.limit(this.submitLimiter, clientIp(req));
-    const result = await this.relay.submit(
-      dto.contractId,
-      dto.function,
-      dto.args,
-      dto.entryXdr,
-      dto.validUntilLedgerSeq,
-      {
-        authenticatorDataHex: dto.assertion.authenticatorDataHex,
-        clientDataJsonBase64: dto.assertion.clientDataJsonBase64,
-        signatureHex: dto.assertion.signatureHex,
-      },
-      dto.contractKind,
+    const ip = clientIp(req);
+    this.limit(this.submitLimiter, ip);
+    const { txHash } = await this.recorder.track(
+      dto,
+      'passkey',
+      this.relay.submit(
+        dto.contractId,
+        dto.function,
+        dto.args,
+        dto.entryXdr,
+        dto.validUntilLedgerSeq,
+        {
+          authenticatorDataHex: dto.assertion.authenticatorDataHex,
+          clientDataJsonBase64: dto.assertion.clientDataJsonBase64,
+          signatureHex: dto.assertion.signatureHex,
+        },
+        dto.contractKind,
+        ip,
+      ),
     );
-    // Best-effort admin-dashboard logging, after the on-chain result is
-    // already confirmed — never let this affect the real response. See
-    // AdminActivityRepository's doc comment: a read-side cache, not a
-    // second source of truth, so a failure here is just a dropped
-    // dashboard row, not something worth failing the request over.
-    try {
-      const feeBps = ['buy', 'sell'].includes(dto.function)
-        ? await (dto.contractKind === 'perpetual'
-            ? this.stellar.getPerpetualFee(dto.contractId)
-            : this.stellar.getFee(dto.contractId)
-          ).catch(() => undefined) // the row matters more than its fee: `/wallets/activity` is built from it
-        : undefined;
-      this.activity.recordWalletAction({
-        contractId: dto.contractId,
-        walletAddress: result.walletAddress,
-        functionName: dto.function as WalletActionFunction,
-        collateralAmount: feeBearingAmount(dto.function, dto.args),
-        feeBps,
-        txHash: result.txHash,
-        source: 'passkey',
-      });
-    } catch (err) {
-      this.logger.warn(`failed to record admin-activity row for tx ${result.txHash}: ${(err as Error).message}`);
-    }
-    return { txHash: result.txHash };
+    return { txHash };
   }
 
   private limit(limiter: SlidingWindowLimiter, ip: string): void {

@@ -5,7 +5,6 @@ import {
   Get,
   HttpCode,
   HttpException,
-  Logger,
   Post,
   Req,
   Res,
@@ -13,10 +12,9 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response } from 'express';
-import { EmailAuthService, type EmailTradeResult } from './email-auth.service';
-import { StellarService } from './stellar.service';
-import { AdminActivityRepository, type WalletActionFunction } from './admin-activity.repository';
-import { feeBearingAmount } from './wire-args';
+import { EmailAuthService } from './email-auth.service';
+import { TradeRecorder } from './trade-recorder.service';
+import { clientIp } from '../client-ip';
 import { RequestEmailCodeDto } from './dto/request-email-code.dto';
 import { VerifyEmailCodeDto } from './dto/verify-email-code.dto';
 import { EmailTradeDto } from './dto/email-trade.dto';
@@ -35,20 +33,17 @@ import { isProduction } from '../config/configuration';
  */
 @Controller('auth/email')
 export class EmailAuthController {
-  private readonly logger = new Logger(EmailAuthController.name);
-
   constructor(
     private readonly emailAuth: EmailAuthService,
     private readonly config: ConfigService,
-    private readonly stellar: StellarService,
-    private readonly activity: AdminActivityRepository,
+    private readonly recorder: TradeRecorder,
   ) {}
 
   @Post('request')
   @HttpCode(200)
-  async request(@Body() dto: RequestEmailCodeDto) {
+  async request(@Req() req: Request, @Body() dto: RequestEmailCodeDto) {
     try {
-      await this.emailAuth.requestCode(dto.email);
+      await this.emailAuth.requestCode(dto.email, clientIp(req));
     } catch (err) {
       throw toHttpException(err);
     }
@@ -90,43 +85,16 @@ export class EmailAuthController {
     if (!session) {
       throw new UnauthorizedException('not signed in');
     }
-    let result: EmailTradeResult & { repeated: boolean };
     try {
-      result = await this.emailAuth.trade(
-        session.email,
-        dto.requestId,
-        dto.contractId,
-        dto.function,
-        dto.args,
-        dto.contractKind,
+      const { txHash } = await this.recorder.track(
+        dto,
+        'email',
+        this.emailAuth.trade(session.email, dto.requestId, dto.contractId, dto.function, dto.args, dto.contractKind),
       );
+      return { txHash };
     } catch (err) {
       throw toHttpException(err);
     }
-    if (result.repeated) return { txHash: result.txHash }; // already logged below by the first request
-    // Best-effort admin-dashboard logging — see wallet.controller.ts's
-    // `submit` handler for the identical pattern and why a failure here
-    // must never affect the real response.
-    try {
-      const feeBps = ['buy', 'sell'].includes(dto.function)
-        ? await (dto.contractKind === 'perpetual'
-            ? this.stellar.getPerpetualFee(dto.contractId)
-            : this.stellar.getFee(dto.contractId)
-          ).catch(() => undefined) // the row matters more than its fee: `/wallets/activity` is built from it
-        : undefined;
-      this.activity.recordWalletAction({
-        contractId: dto.contractId,
-        walletAddress: result.walletAddress,
-        functionName: dto.function as WalletActionFunction,
-        collateralAmount: feeBearingAmount(dto.function, dto.args),
-        feeBps,
-        txHash: result.txHash,
-        source: 'email',
-      });
-    } catch (err) {
-      this.logger.warn(`failed to record admin-activity row for tx ${result.txHash}: ${(err as Error).message}`);
-    }
-    return { txHash: result.txHash };
   }
 
   private cookieOptions() {

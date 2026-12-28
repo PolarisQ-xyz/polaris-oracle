@@ -10,7 +10,8 @@ import { StrKey } from '@stellar/stellar-sdk';
 import Database from 'better-sqlite3';
 import { AdminActivityRepository } from './admin-activity.repository';
 import { AdminGuard } from './admin.guard';
-import { AuthRelayService } from './auth-relay.service';
+import { AuthRelayService, UnconfirmedTransactionException } from './auth-relay.service';
+import { TradeRecorder } from './trade-recorder.service';
 import { MARKETS_DB_PATH } from './market.repository';
 import { PasskeyWalletRepository } from './passkey-wallet.repository';
 import { PerpetualRepository, PERPETUALS_DB_PATH } from './perpetual.repository';
@@ -50,7 +51,7 @@ describe('WalletController over HTTP', () => {
     }),
     getFee: jest.fn().mockResolvedValue(100),
   };
-  const relay = { prepare: jest.fn().mockResolvedValue({ entryXdr: 'x' }), submit: jest.fn() };
+  const relay = { prepare: jest.fn().mockResolvedValue({ entryXdr: 'x' }), submit: jest.fn(), landedLate: jest.fn() };
 
   async function start(limits: Record<string, number> = {}) {
     const values: Record<string, unknown> = {
@@ -74,6 +75,7 @@ describe('WalletController over HTTP', () => {
         PasskeyWalletRepository,
         PerpetualRepository,
         WalletDeployRateLimiter,
+        TradeRecorder,
         AdminGuard,
       ],
     }).compile();
@@ -217,6 +219,19 @@ describe('WalletController over HTTP', () => {
     });
     expect(res).toEqual({ status: 201, body: { txHash: 'T' } });
     expect((await get(`/wallets/activity?address=${wallet}`)).body.contracts).toEqual([{ contractId: market, contractKind: 'market' }]);
+  });
+
+  it.each([true, false])('a trade unconfirmed at first answers 504, and is listed only if it landed (%s)', async (landed) => {
+    await start();
+    const [wallet, market] = [contractId(), contractId()];
+    relay.submit.mockRejectedValue(new UnconfirmedTransactionException('T', wallet));
+    relay.landedLate.mockResolvedValue(landed);
+    const res = await post('/wallets/tx/submit', {
+      entryXdr: 'x', validUntilLedgerSeq: 1, contractId: market, function: 'redeem', args: {},
+      assertion: { authenticatorDataHex: '', clientDataJsonBase64: '', signatureHex: '' },
+    });
+    expect(res).toMatchObject({ status: 504, body: { message: expect.stringMatching(/not confirmed yet/) } });
+    expect((await get(`/wallets/activity?address=${wallet}`)).body.contracts).toHaveLength(landed ? 1 : 0);
   });
 
   it('limits deploys per client behind Fly, not per proxy, and ignores the header elsewhere', async () => {

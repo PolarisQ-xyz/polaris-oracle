@@ -105,6 +105,7 @@ export class AdminActivityRepository implements OnModuleDestroy {
     `);
   }
 
+  /** Recording the same action of the same transaction again does nothing, so a re-sent request isn't counted twice. */
   recordWalletAction(action: {
     contractId: string;
     walletAddress: string;
@@ -117,7 +118,11 @@ export class AdminActivityRepository implements OnModuleDestroy {
     this.db
       .prepare(
         `INSERT INTO wallet_actions (contract_id, wallet_address, function, collateral_amount, fee_bps, tx_hash, source, created_at)
-         VALUES (@contractId, @walletAddress, @functionName, @collateralAmount, @feeBps, @txHash, @source, @createdAt)`,
+         SELECT @contractId, @walletAddress, @functionName, @collateralAmount, @feeBps, @txHash, @source, @createdAt
+         WHERE @txHash = '' OR NOT EXISTS (
+           SELECT 1 FROM wallet_actions
+           WHERE wallet_address = @walletAddress AND contract_id = @contractId AND tx_hash = @txHash AND function = @functionName
+         )`,
       )
       .run({
         ...action,

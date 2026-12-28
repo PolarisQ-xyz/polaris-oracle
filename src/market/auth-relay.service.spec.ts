@@ -1,7 +1,7 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { Account, Asset, Contract, Keypair, Networks, SorobanDataBuilder, StrKey, xdr } from '@stellar/stellar-sdk';
-import { AuthRelayService } from './auth-relay.service';
+import { Account, Address, Asset, Contract, Keypair, Networks, SorobanDataBuilder, StrKey, xdr } from '@stellar/stellar-sdk';
+import { AuthRelayService, UnconfirmedTransactionException } from './auth-relay.service';
 import type { MarketRepository } from './market.repository';
 import type { PerpetualRepository } from './perpetual.repository';
 
@@ -112,7 +112,7 @@ describe('AuthRelayService contract allowlist', () => {
   describe('sending', () => {
     const send = (relay: AuthRelayService) =>
       (relay as unknown as { sponsorAndSend: (...a: unknown[]) => Promise<string> }).sponsorAndSend(
-        new Contract(MARKET_ID).call('redeem'), SIM, 'redeem',
+        new Contract(MARKET_ID).call('redeem'), SIM, 'redeem', WALLET,
       );
     const SIM = {
       _parsed: true, transactionData: new SorobanDataBuilder(), minResourceFee: '1', result: { auth: [], retval: xdr.ScVal.scvVoid() }, latestLedger: 1,
@@ -136,14 +136,113 @@ describe('AuthRelayService contract allowlist', () => {
     it('does not call an unconfirmed transaction a failure', async () => {
       const { relay, poll } = ready('PENDING');
       poll.mockRejectedValue(new Error('not confirmed'));
-      await expect(send(relay)).rejects.toMatchObject({ status: 504, message: expect.stringMatching(/not confirmed yet.*HASH/) });
+      await expect(send(relay)).rejects.toMatchObject({ status: 504, message: expect.stringMatching(/not confirmed yet.*[0-9a-f]{64}/) });
     });
 
     it('returns the hash on success and a plain message on an on-chain failure', async () => {
       const { relay, poll } = ready('PENDING');
       poll.mockResolvedValueOnce({ status: 'SUCCESS' }).mockResolvedValueOnce({ status: 'FAILED' });
-      await expect(send(relay)).resolves.toBe('HASH');
+      await expect(send(relay)).resolves.toMatch(/^[0-9a-f]{64}$/);
       await expect(send(relay)).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/failed on the network/) });
+    });
+
+    it('a send that got no answer may have landed, so it is looked up rather than reported as failed', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        const { relay, poll } = ready('PENDING');
+        (relay as unknown as { server: Record<string, jest.Mock> }).server.sendTransaction.mockRejectedValue(new Error('socket hang up'));
+        poll.mockResolvedValue({ status: 'SUCCESS' });
+        const sent = send(relay);
+        await jest.advanceTimersByTimeAsync(5_000);
+        await expect(sent).resolves.toMatch(/^[0-9a-f]{64}$/);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('submitting', () => {
+    const entry = (wallet = WALLET, nonce = 1) =>
+      new xdr.SorobanAuthorizationEntry({
+        credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+          new xdr.SorobanAddressCredentials({
+            address: new Address(wallet).toScAddress(),
+            nonce: xdr.Int64.fromString(String(nonce)),
+            signatureExpirationLedger: 0,
+            signature: xdr.ScVal.scvVoid(),
+          }),
+        ),
+        rootInvocation: new xdr.SorobanAuthorizedInvocation({
+          function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+            new xdr.InvokeContractArgs({ contractAddress: new Address(MARKET_ID).toScAddress(), functionName: 'redeem', args: [] }),
+          ),
+          subInvocations: [],
+        }),
+      }).toXDR('base64');
+    const SIGNED = { authenticatorDataHex: '00', clientDataJsonBase64: 'AA==', signatureHex: '00' };
+    const submit = (relay: AuthRelayService, nonce = 1, wallet = WALLET) =>
+      relay.submit(MARKET_ID, 'redeem', {}, entry(wallet, nonce), 100, SIGNED).then((r) => r.txHash, (e) => e.getStatus());
+
+    function ready() {
+      const { relay } = makeRelay({ markets: [MARKET_ID] });
+      const internals = relay as unknown as { server: Record<string, jest.Mock>; sponsorAndSend: jest.Mock; logger: { warn: () => void } };
+      internals.server.getAccount = jest.fn().mockResolvedValue(new Account(Keypair.random().publicKey(), '1'));
+      internals.server.simulateTransaction = jest.fn().mockResolvedValue({ transactionData: {}, latestLedger: 1 });
+      internals.sponsorAndSend = jest.fn();
+      jest.spyOn(internals.logger, 'warn').mockImplementation(() => undefined);
+      return { relay, send: internals.sponsorAndSend, simulate: internals.server.simulateTransaction };
+    }
+
+    it('a re-sent request gets the first one\'s answer, during and after it', async () => {
+      const { relay, send } = ready();
+      send.mockResolvedValue('TX');
+      await expect(Promise.all([submit(relay), submit(relay)])).resolves.toEqual(['TX', 'TX']);
+      await expect(submit(relay)).resolves.toBe('TX');
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays undecided for a repeat of an unconfirmed trade, but lets a refused one run again', async () => {
+      const { relay, send } = ready();
+      send.mockRejectedValueOnce(new UnconfirmedTransactionException('TX', WALLET));
+      await expect(submit(relay)).resolves.toBe(504);
+      await expect(submit(relay)).resolves.toBe(504);
+      expect(send).toHaveBeenCalledTimes(1);
+
+      send.mockRejectedValueOnce(new ServiceUnavailableException()).mockResolvedValueOnce('TX2');
+      await expect(submit(relay, 2)).resolves.toBe(503);
+      await expect(submit(relay, 2)).resolves.toBe('TX2');
+    });
+
+    it('never says "nothing moved" when the signature was already used', async () => {
+      const { relay, simulate } = ready();
+      simulate.mockResolvedValue({ error: 'HostError: Error(Auth, ExistingValue)', events: [] });
+      await expect(submit(relay)).resolves.toBe(504);
+    });
+
+    it('runs one trade per wallet at a time, without holding up other wallets', async () => {
+      const { relay, send } = ready();
+      let finish!: (tx: string) => void;
+      send.mockReturnValueOnce(new Promise((r) => (finish = r))).mockResolvedValue('NEXT');
+      const first = submit(relay, 1);
+      await new Promise((r) => setTimeout(r, 20));
+      await expect(submit(relay, 2)).resolves.toBe(429);
+      const other = submit(relay, 3, randomContractId());
+      finish('TX');
+      await expect(first).resolves.toBe('TX');
+      await expect(other).resolves.toBe('NEXT');
+      await expect(submit(relay, 4)).resolves.toBe('NEXT');
+    });
+
+    it('an unverified request cannot make a wallet busy', async () => {
+      const { relay, send, simulate } = ready();
+      let fail!: () => void;
+      simulate.mockReturnValueOnce(new Promise((r) => (fail = () => r({ error: 'bad signature', events: [] }))));
+      send.mockResolvedValue('TX');
+      const forged = submit(relay, 1);
+      await new Promise((r) => setTimeout(r, 20));
+      await expect(submit(relay, 2)).resolves.toBe('TX');
+      fail();
+      await expect(forged).resolves.toBe(400);
     });
   });
 });

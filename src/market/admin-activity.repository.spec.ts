@@ -160,4 +160,11 @@ describe('AdminActivityRepository', () => {
       expect(repo.countSettlementChecksByOutcome()).toEqual({ ok: 1, skipped: 1, failed: 0 });
     });
   });
+
+  it('counts a trade once however often it is reported', () => {
+    const repo = new AdminActivityRepository(':memory:', makeConfig());
+    const trade = { contractId: 'C', walletAddress: 'W', functionName: 'buy', collateralAmount: '1', feeBps: 1, source: 'passkey' } as const;
+    for (const txHash of ['T1', 'T1', 'T2']) repo.recordWalletAction({ ...trade, txHash });
+    expect(repo.countWalletActions()).toBe(2);
+  });
 });

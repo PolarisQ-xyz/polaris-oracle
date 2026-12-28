@@ -3,10 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import * as jwt from 'jsonwebtoken';
 import { StellarService } from './stellar.service';
-import { AuthRelayService } from './auth-relay.service';
+import { AuthRelayService, type SubmitResult } from './auth-relay.service';
 import { FaucetService } from './faucet.service';
 import { EmailAuthRepository } from './email-auth.repository';
-import { EMAIL_SENDER, type EmailSender } from './email-sender';
+import { EMAIL_SENDER, EmailDeliveryUnknownError, type EmailSender } from './email-sender';
 import { encryptAtRest, decryptAtRest } from './email-crypto';
 import { generateP256Keypair, signChallengeWithEmailWallet } from './email-wallet-signer';
 import { SlidingWindowLimiter } from '../sliding-window-limiter';
@@ -19,11 +19,6 @@ const HOUR_MS = 60 * 60 * 1000;
 const MAX_REMEMBERED_TRADES = 1_000;
 
 export class EmailAuthError extends Error {}
-
-export interface EmailTradeResult {
-  txHash: string;
-  walletAddress: string;
-}
 
 interface SessionClaims {
   email: string;
@@ -48,9 +43,10 @@ interface SessionClaims {
 export class EmailAuthService {
   private readonly logger = new Logger(EmailAuthService.name);
   private readonly codesPerAddress: SlidingWindowLimiter;
+  private readonly codesPerClient: SlidingWindowLimiter;
   private readonly codesTotal: SlidingWindowLimiter;
   private readonly trades: SlidingWindowLimiter;
-  private readonly tradeResults = new Map<string, Promise<EmailTradeResult>>();
+  private readonly tradeResults = new Map<string, Promise<SubmitResult>>();
   /** Wallet creations under way, so two sign-ins for one new email share a wallet instead of racing to make two. */
   private readonly creating = new Map<string, Promise<string>>();
 
@@ -63,6 +59,7 @@ export class EmailAuthService {
     @Inject(EMAIL_SENDER) private readonly sender: EmailSender,
   ) {
     this.codesPerAddress = new SlidingWindowLimiter(config.get<number>('emailCodeMaxPerHourPerAddress')!, HOUR_MS);
+    this.codesPerClient = new SlidingWindowLimiter(config.get<number>('emailCodeMaxPerHourPerClient')!, HOUR_MS);
     this.codesTotal = new SlidingWindowLimiter(config.get<number>('emailCodeGlobalMaxPerHour')!, HOUR_MS);
     this.trades = new SlidingWindowLimiter(config.get<number>('relaySubmitMaxPerMinute')!, 60_000);
   }
@@ -74,10 +71,11 @@ export class EmailAuthService {
   }
 
   /**
-   * Limited per email address and in total, never per IP: these requests
-   * reach us through the frontend's proxy, so everyone shares its addresses.
+   * `client` is the caller's IP address: browsers call this one directly,
+   * not through the frontend's proxy like the other email routes. Without a
+   * limit on it, one script could use up everybody's codes for the hour.
    */
-  async requestCode(email: string): Promise<void> {
+  async requestCode(email: string, client: string): Promise<void> {
     this.assertEnabled();
     const normalized = email.trim().toLowerCase();
     const existing = this.repo.getCode(normalized);
@@ -89,6 +87,9 @@ export class EmailAuthService {
 
     if (this.codesPerAddress.isExhausted(normalized)) {
       throw new HttpException('Too many codes requested for this email. Try again in an hour.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (!this.codesPerClient.tryConsume(client)) {
+      throw new HttpException('Too many sign-in codes requested. Please try again in an hour.', HttpStatus.TOO_MANY_REQUESTS);
     }
     if (!this.codesTotal.tryConsume('all')) {
       this.logger.error('global login code limit reached (EMAIL_CODE_GLOBAL_MAX_PER_HOUR)');
@@ -108,6 +109,12 @@ export class EmailAuthService {
         `Your sign-in code is ${code}. It expires in ${Math.round(ttlMs / 60_000)} minutes. If you didn't request this, ignore this email.`,
       );
     } catch (err) {
+      if (err instanceof EmailDeliveryUnknownError) {
+        // It may well arrive, so its code must work. If not, the user can
+        // ask for another after the cooldown.
+        this.logger.warn(`a login code may not have been delivered: ${err.message}`);
+        return;
+      }
       // The saved code is also what the resend cooldown is measured from.
       this.repo.deleteCodeIfHash(normalized, codeHash);
       this.logger.error(`sending a login code failed: ${(err as Error).message}`);
@@ -167,11 +174,11 @@ export class EmailAuthService {
     functionName: string,
     args: WireArgs,
     contractKind?: ContractKind,
-  ): Promise<EmailTradeResult & { repeated: boolean }> {
+  ): Promise<SubmitResult> {
     const id = requestId?.toLowerCase();
     const key = `${email} ${id}`;
     const earlier = id ? this.tradeResults.get(key) : undefined;
-    if (earlier) return { ...(await earlier), repeated: true };
+    if (earlier) return earlier;
 
     if (!this.trades.tryConsume(email)) {
       throw new HttpException('Too many trades in a short time. Please wait a minute and try again.', HttpStatus.TOO_MANY_REQUESTS);
@@ -187,7 +194,7 @@ export class EmailAuthService {
         this.tradeResults.delete(this.tradeResults.keys().next().value!);
       }
     }
-    return { ...(await result), repeated: false };
+    return result;
   }
 
   /** Signs and submits a sponsored contract call on behalf of `email`'s custodial wallet — the email-login equivalent of the frontend's `callAsWallet` + a browser passkey prompt, minus the browser. */
@@ -197,7 +204,7 @@ export class EmailAuthService {
     functionName: string,
     args: WireArgs,
     contractKind?: ContractKind,
-  ): Promise<EmailTradeResult> {
+  ): Promise<SubmitResult> {
     const walletRow = this.repo.getWallet(email);
     if (!walletRow) {
       throw new EmailAuthError('No wallet found for this session — sign in again.');

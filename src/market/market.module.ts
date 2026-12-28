@@ -19,6 +19,7 @@ import { MarketEvents } from './market-events';
 import { StellarService } from './stellar.service';
 import { OracleService } from './oracle.service';
 import { AuthRelayService } from './auth-relay.service';
+import { TradeRecorder } from './trade-recorder.service';
 import { FaucetService } from './faucet.service';
 import { WalletDeployRateLimiter } from './wallet-deploy-rate-limiter.service';
 import { EmailAuthService } from './email-auth.service';
@@ -46,6 +47,7 @@ import { EMAIL_SENDER, ConsoleEmailSender, ResendEmailSender } from './email-sen
     StellarService,
     OracleService,
     AuthRelayService,
+    TradeRecorder,
     FaucetService,
     WalletDeployRateLimiter,
     EmailAuthService,

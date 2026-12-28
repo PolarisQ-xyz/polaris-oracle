@@ -16,6 +16,11 @@ const BY_NAME: Record<string, string> = {
   NothingToRedeem: 'You have nothing to redeem in this market.',
 };
 
+/** The signed entry was used before: an earlier copy of the same request already ran on-chain. */
+export function isUsedNonce(error: string): boolean {
+  return /nonce already exists|Error\(Auth, ExistingValue\)/.test(error);
+}
+
 /**
  * What to tell the user about a failed simulation. The code in the summary
  * line (`Error(Contract, #10)`) is ambiguous on its own: a failure inside

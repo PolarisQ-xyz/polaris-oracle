@@ -18,11 +18,13 @@ describe('configuration', () => {
     RESEND_API_KEY: 'k',
     EMAIL_WALLET_ENC_KEY: 'ab'.repeat(32),
     SESSION_JWT_SECRET: 's',
+    EMAIL_WALLET_ORIGIN: 'https://polaris.example',
+    SMART_WALLET_FACTORY_CONTRACT: 'CFACTORY',
   };
 
   it('enables email login in production only when it can really work', () => {
     expect(load(COMPLETE).emailLoginEnabled).toBe(true);
-    for (const name of ['EMAIL_PROVIDER', 'RESEND_API_KEY', 'EMAIL_WALLET_ENC_KEY', 'SESSION_JWT_SECRET']) {
+    for (const name of Object.keys(COMPLETE).filter((k) => k !== 'NODE_ENV')) {
       expect(load({ ...COMPLETE, [name]: '' }).emailLoginEnabled).toBe(false);
     }
     expect(load({ ...COMPLETE, EMAIL_WALLET_ENC_KEY: 'short' }).emailLoginEnabled).toBe(false);

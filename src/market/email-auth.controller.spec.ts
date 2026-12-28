@@ -10,7 +10,6 @@ async function cookiesIn(nodeEnv: string): Promise<{ login: string; logout: stri
     { verifyCode: async () => ({ address: 'C', sessionToken: 'token' }) } as any,
     { get: () => 3600 } as any,
     {} as any,
-    {} as any,
   );
   const app = express();
   app.get('/login', async (_req, res) => void res.json(await controller.verify({ email: 'a@b.c', code: '1' } as any, res)));

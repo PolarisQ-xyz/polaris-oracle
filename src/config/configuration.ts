@@ -30,8 +30,9 @@ export interface AppConfig {
   /** Per client IP, on POST /wallets/tx/prepare and /wallets/tx/submit. */
   relayPrepareMaxPerMinute: number;
   relaySubmitMaxPerMinute: number;
-  /** Login codes, per address and in total. Not per IP: these requests arrive through the frontend's proxy. */
+  /** Login codes, per email address, per client IP and in total. */
   emailCodeMaxPerHourPerAddress: number;
+  emailCodeMaxPerHourPerClient: number;
   emailCodeGlobalMaxPerHour: number;
   settleFreshnessWindowSecs: number;
   emailWalletEncKeyHex: string;
@@ -145,6 +146,10 @@ function resolveEmailLoginEnabled(): boolean {
   // email wallet created before a restart becomes unrecoverable.
   if (!/^[0-9a-fA-F]{64}$/.test(process.env.EMAIL_WALLET_ENC_KEY ?? '')) missing.push('EMAIL_WALLET_ENC_KEY (64 hex characters)');
   if (!process.env.SESSION_JWT_SECRET) missing.push('SESSION_JWT_SECRET');
+  // Without these, people can sign in but never trade: every signature is
+  // made for localhost, or there is no wallet to sign for.
+  if (!process.env.EMAIL_WALLET_ORIGIN) missing.push('EMAIL_WALLET_ORIGIN');
+  if (!process.env.SMART_WALLET_FACTORY_CONTRACT) missing.push('SMART_WALLET_FACTORY_CONTRACT');
   if (missing.length === 0) return true;
   // eslint-disable-next-line no-console
   console.warn(`[config] email login is disabled, missing: ${missing.join(', ')}`);
@@ -251,6 +256,7 @@ export default (): AppConfig => ({
   relayPrepareMaxPerMinute: limitFromEnv('RELAY_PREPARE_MAX_PER_MINUTE', 60),
   relaySubmitMaxPerMinute: limitFromEnv('RELAY_SUBMIT_MAX_PER_MINUTE', 30),
   emailCodeMaxPerHourPerAddress: limitFromEnv('EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS', 5),
+  emailCodeMaxPerHourPerClient: limitFromEnv('EMAIL_CODE_MAX_PER_HOUR_PER_CLIENT', 10),
   emailCodeGlobalMaxPerHour: limitFromEnv('EMAIL_CODE_GLOBAL_MAX_PER_HOUR', 100),
   settleFreshnessWindowSecs: Number(process.env.SETTLE_FRESHNESS_WINDOW_SECS ?? 300),
   // 32 bytes hex = AES-256-GCM key, encrypting custodial private keys at rest.

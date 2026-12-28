@@ -4,6 +4,9 @@ import { isProduction } from '../config/configuration';
 
 const SEND_TIMEOUT_MS = 10_000;
 
+/** The provider never answered, so the email may or may not be on its way. Any other error from `send` means it isn't. */
+export class EmailDeliveryUnknownError extends Error {}
+
 export interface EmailSender {
   send(to: string, subject: string, textBody: string): Promise<void>;
 }
@@ -51,6 +54,8 @@ export class ResendEmailSender implements EmailSender {
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ from, to, subject, text: textBody }),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    }).catch((err: Error) => {
+      throw new EmailDeliveryUnknownError(`no answer from Resend: ${err.message}`);
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');

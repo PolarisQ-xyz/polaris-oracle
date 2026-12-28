@@ -37,7 +37,7 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `STELLAR_RPC_URL` | `https://soroban-testnet.stellar.org` |
 | `STELLAR_NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` |
 | `STELLAR_NETWORK` | `testnet` |
-| `EMAIL_PROVIDER` | Unset: email login is off in production. Set `resend` to turn it on (also needs `RESEND_API_KEY`, `EMAIL_WALLET_ENC_KEY`, `SESSION_JWT_SECRET`). |
+| `EMAIL_PROVIDER` | Unset: email login is off in production. Set `resend` to turn it on (also needs `RESEND_API_KEY`, `EMAIL_WALLET_ENC_KEY`, `SESSION_JWT_SECRET`, `EMAIL_WALLET_ORIGIN`, `SMART_WALLET_FACTORY_CONTRACT`). |
 | `RESEND_API_KEY` | Required only if `EMAIL_PROVIDER=resend`. |
 | `EMAIL_FROM` | `Polaris <login@polaris.app>` |
 | `SETTLE_ORACLE_TOLERANCE_BPS` | `150` |
@@ -47,6 +47,7 @@ This document enumerates **all Fly.io secrets** required to run a fresh Polaris 
 | `RELAY_PREPARE_MAX_PER_MINUTE` | `60`, per client IP |
 | `RELAY_SUBMIT_MAX_PER_MINUTE` | `30`, per client IP |
 | `EMAIL_CODE_MAX_PER_HOUR_PER_ADDRESS` | `5` |
+| `EMAIL_CODE_MAX_PER_HOUR_PER_CLIENT` | `10`, per client IP |
 | `EMAIL_CODE_GLOBAL_MAX_PER_HOUR` | `100`, across everyone. Keep within the Resend quota. |
 | `FAUCET_MAX_PER_HOUR` | `3` |
 | `FAUCET_AMOUNT_STROOPS` | `5000000000` (500 XLM) |
@@ -94,7 +95,7 @@ To force a pass, call `POST /markets/factory/run` with the admin key.
 ## Upgrading an existing deployment
 
 - New tables are created on boot (`vault_redemptions`, `vault_seeds`,
-  `passkey_wallets`, `email_wallet_pending_keys`). No existing table changes, so
+  `passkey_wallets`, `email_wallet_pending_keys`, `email_trade_requests`). No existing table changes, so
   rolling back to the previous version is safe for the database.
 - If `WALLET_DEPLOY_MAX_PER_HOUR` was set as a secret to the old value of 5,
   remove it (`fly secrets unset`) to get the new default.
