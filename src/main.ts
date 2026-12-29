@@ -47,6 +47,10 @@ async function bootstrap() {
   // ('0.0.0.0' or omitted) is unreachable despite the process reporting
   // "started". Bind the wildcard IPv6 address instead.
   await app.listen(port, '::');
+  // Longer than the proxies in front of us keep an idle connection. Node's
+  // default of 5s closes some just as a proxy sends a trade down them, which
+  // the user sees as an error.
+  app.getHttpServer().keepAliveTimeout = 125_000;
   // eslint-disable-next-line no-console
   console.log(`polaris-oracle listening on [::]:${port}`);
 }
