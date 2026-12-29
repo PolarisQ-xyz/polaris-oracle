@@ -58,6 +58,23 @@ describe('StellarService RPC retry', () => {
     expect(calls).toBe(3);
   });
 
+  it('fetches a token spec once for many balance reads, but again after a failed fetch', async () => {
+    const service = makeService();
+    const token = { balance: async () => ({ result: 5n }) } as unknown as contract.Client;
+    const from = jest.spyOn(contract.Client, 'from').mockRejectedValue(new Error('fetch failed'));
+    try {
+      await expect(service.tokenBalance('CTOKEN', 'CWALLET')).rejects.toThrow('fetch failed');
+      expect(from).toHaveBeenCalledTimes(3);
+
+      from.mockResolvedValue(token);
+      expect(await Promise.all([service.tokenBalance('CTOKEN', 'CA'), service.tokenBalance('CTOKEN', 'CB')])).toEqual([5n, 5n]);
+      expect(await service.tokenBalance('CTOKEN', 'CA')).toBe(5n);
+      expect(from).toHaveBeenCalledTimes(4);
+    } finally {
+      from.mockRestore();
+    }
+  });
+
   it('does not retry a genuine contract-level rejection surfaced via .unwrap()', async () => {
     // .unwrap() is called separately, after withRpcRetry's call already
     // resolved successfully — a real Err result must not trigger a retry,

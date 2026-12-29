@@ -680,15 +680,13 @@ export class StellarService {
   // straight off the ledger instead, so this is the one client builder in
   // this file that isn't backed by `buildClient`.
 
-  /**
-   * A wallet's spendable collateral balance, in stroops — what the
-   * frontend shows next to a signed-in wallet's address, and what
-   * `email-auth.service.ts`'s best-effort faucet funding is trying to make
-   * nonzero on first login. Read-only SEP-41 `balance(id)`; no signer
-   * needed, `oraclePublicKey` is only the simulation's source account.
-   */
-  async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
-    const client = await this.withRpcRetry('spec', tokenContractId, () =>
+  private readonly tokenClients = new Map<string, Promise<StellarContract.Client>>();
+
+  /** Kept per token: its spec never changes, and fetching it again would double the cost of every balance read. A failed fetch isn't kept. */
+  private tokenClient(tokenContractId: string): Promise<StellarContract.Client> {
+    const cached = this.tokenClients.get(tokenContractId);
+    if (cached) return cached;
+    const client = this.withRpcRetry('spec', tokenContractId, () =>
       StellarContract.Client.from({
         contractId: tokenContractId,
         networkPassphrase: this.networkPassphrase,
@@ -698,6 +696,20 @@ export class StellarService {
         server: this.server,
       }),
     );
+    this.tokenClients.set(tokenContractId, client);
+    client.catch(() => this.tokenClients.delete(tokenContractId));
+    return client;
+  }
+
+  /**
+   * A wallet's spendable collateral balance, in stroops — what the
+   * frontend shows next to a signed-in wallet's address, and what
+   * `email-auth.service.ts`'s best-effort faucet funding is trying to make
+   * nonzero on first login. Read-only SEP-41 `balance(id)`; no signer
+   * needed, `oraclePublicKey` is only the simulation's source account.
+   */
+  async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
+    const client = await this.tokenClient(tokenContractId);
     const tx = await this.withRpcRetry('balance', tokenContractId, () =>
       (client as unknown as { balance(args: { id: string }): Promise<StellarContract.AssembledTransaction<bigint>> }).balance({
         id: holderAddress,
