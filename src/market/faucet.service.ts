@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SlidingWindowLimiter } from '../sliding-window-limiter';
 
@@ -17,6 +17,7 @@ const RETRY_DELAY_MS = 1_000;
  */
 @Injectable()
 export class FaucetService {
+  private readonly logger = new Logger(FaucetService.name);
   private readonly limiter: SlidingWindowLimiter;
 
   constructor(private readonly config: ConfigService) {
@@ -28,8 +29,18 @@ export class FaucetService {
     return this.limiter.tryConsume(address);
   }
 
+  /** Call after `tryConsume`. If Friendbot is down the hit is given back: an outage must not lock a new user out of their first XLM for an hour. */
   async fund(address: string): Promise<{ funded: boolean; alreadyExists: boolean }> {
-    const { ok, status, body } = await this.askFriendbot(address);
+    let answer: { ok: boolean; status: number; body: string };
+    try {
+      answer = await this.askFriendbot(address);
+      if (answer.status >= 500) throw new Error(`${answer.status} ${answer.body}`);
+    } catch (err) {
+      this.limiter.refund(address);
+      this.logger.warn(`friendbot is unavailable: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('The test network faucet is not responding. Try again in a moment.');
+    }
+    const { ok, status, body } = answer;
     if (ok) {
       return { funded: true, alreadyExists: false };
     }

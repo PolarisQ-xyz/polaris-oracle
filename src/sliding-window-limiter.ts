@@ -25,6 +25,13 @@ export class SlidingWindowLimiter {
     return true;
   }
 
+  /** Gives back the latest hit, for something that failed through no fault of the caller. */
+  refund(key: string): void {
+    const recent = this.recent(key).slice(0, -1);
+    if (recent.length > 0) this.hits.set(key, recent);
+    else this.hits.delete(key);
+  }
+
   isExhausted(key: string): boolean {
     return this.recent(key).length >= this.max;
   }

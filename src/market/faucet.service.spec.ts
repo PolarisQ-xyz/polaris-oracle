@@ -69,7 +69,7 @@ describe('FaucetService', () => {
       text: async () => 'internal error',
     }) as unknown as typeof fetch;
     try {
-      await expect(svc.fund('GADDRESS')).rejects.toThrow(/friendbot funding failed/);
+      await expect(svc.fund('GADDRESS')).rejects.toThrow(/not responding/);
     } finally {
       global.fetch = realFetch;
     }
@@ -92,8 +92,20 @@ describe('FaucetService', () => {
 
     it('gives up after three tries', async () => {
       fetchMock.mockRejectedValue(new TypeError('fetch failed'));
-      await expect(new FaucetService(makeConfig()).fund('C')).rejects.toThrow('fetch failed');
+      await expect(new FaucetService(makeConfig()).fund('C')).rejects.toThrow('not responding');
       expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not count an outage against the wallet, but does count a success', async () => {
+      const svc = new FaucetService(makeConfig({ faucetMaxPerHour: 1 }));
+      fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+      expect(svc.tryConsume('C')).toBe(true);
+      await expect(svc.fund('C')).rejects.toMatchObject({ status: 503 });
+
+      fetchMock.mockResolvedValue(answer(200) as any);
+      expect(svc.tryConsume('C')).toBe(true);
+      await svc.fund('C');
+      expect(svc.tryConsume('C')).toBe(false);
     });
 
     it('does not repeat a refusal', async () => {
