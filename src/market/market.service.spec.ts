@@ -308,6 +308,48 @@ describe('MarketService — settlement orchestration', () => {
     }
   });
 
+  describe('after an outage', () => {
+    const down = () => Promise.reject(new Error('fetch failed'));
+    const oracle = { isAvailable: false, waitForUpdate: jest.fn() };
+    const make = (stellar: object, m: Partial<WatchedMarket>) => {
+      const events = new MarketEvents();
+      const finalized = jest.fn();
+      events.on('finalized', finalized);
+      const svc = new MarketService(makeRepo(), stellar as any, oracle as any, {} as ConfigService, events, makeActivity());
+      svc.watch(sample(m));
+      return { svc, finalized };
+    };
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('keeps trying to cancel until it works, then stops', async () => {
+      const cancel = jest.fn(down);
+      const { svc, finalized } = make({ cancel, getMarketState: jest.fn(down) }, { gracePeriodSecs: 1 });
+      await jest.advanceTimersByTimeAsync(3 * 3600_000);
+      expect(svc.get('CCONTRACT1')?.status).toBe('pending');
+      const tries = cancel.mock.calls.length;
+      expect(tries).toBeGreaterThan(15); // every 10 minutes at worst
+      expect(tries).toBeLessThan(25);
+
+      cancel.mockImplementation(() => Promise.resolve('CANCELTX') as any);
+      await jest.advanceTimersByTimeAsync(3600_000);
+      expect(svc.get('CCONTRACT1')?.status).toBe('cancelled');
+      expect(cancel).toHaveBeenCalledTimes(tries + 1);
+      expect(finalized).toHaveBeenCalledTimes(1);
+    });
+
+    it('settles properly, not with a refund, if the network returns within the grace period', async () => {
+      const cancel = jest.fn();
+      const settleViaReflector = jest.fn(down);
+      const { svc } = make({ cancel, settleViaReflector, getMarketState: jest.fn(down) }, { gracePeriodSecs: 3600 });
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      settleViaReflector.mockImplementation(() => Promise.resolve('SETTLETX') as any);
+      await jest.advanceTimersByTimeAsync(3 * 3600_000);
+      expect(svc.get('CCONTRACT1')).toMatchObject({ status: 'settled', settleTxHash: 'SETTLETX' });
+      expect(cancel).not.toHaveBeenCalled();
+    });
+  });
+
   it('does not re-settle or re-cancel an already-finalized market', async () => {
     const repo = makeRepo();
     const stellar = { settle: jest.fn(), cancel: jest.fn() };

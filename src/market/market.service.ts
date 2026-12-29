@@ -27,6 +27,9 @@ const RECONCILE_READ_RETRY_DELAY_MS = 750;
  */
 const SETTLE_RETRY_ATTEMPTS = 3;
 const SETTLE_RETRY_DELAY_MS = 75_000;
+/** Between attempts to cancel, doubling up to the maximum. Never gives up: until a market is final, everyone's money in it is stuck. */
+const CANCEL_RETRY_MIN_MS = 60_000;
+const CANCEL_RETRY_MAX_MS = 600_000;
 /**
  * Confirmed live, twice, this session: a timer scheduled to fire exactly at
  * `expiry`/`grace_period_secs` (computed from this process's wall clock)
@@ -59,6 +62,7 @@ export class MarketService implements OnModuleInit {
   private readonly logger = new Logger(MarketService.name);
   private readonly settleTimers = new Map<string, NodeJS.Timeout>();
   private readonly cancelTimers = new Map<string, NodeJS.Timeout>();
+  private readonly failedCancels = new Map<string, number>();
 
   constructor(
     private readonly repo: MarketRepository,
@@ -133,12 +137,19 @@ export class MarketService implements OnModuleInit {
     this.logger.log(`scheduled cancel fallback for ${m.contractId} in ${Math.round(delay / 1000)}s`);
   }
 
+  private retryLater(timers: Map<string, NodeJS.Timeout>, contractId: string, delayMs: number, attempt: () => Promise<void>): void {
+    clearTimeout(timers.get(contractId));
+    const timer = setTimeout(() => void attempt(), delayMs);
+    timer.unref();
+    timers.set(contractId, timer);
+  }
+
   private isTerminal(status: WatchedMarket['status']): boolean {
     return status === 'settled' || status === 'cancelled';
   }
 
   private async trySettle(m: WatchedMarket): Promise<void> {
-    if (this.isTerminal(m.status)) return;
+    if (this.isTerminal((this.repo.getById(m.contractId) ?? m).status)) return;
 
     if (!this.oracle.isAvailable) {
       // No Lazer payload to settle with at all (no PYTH_LAZER_TOKEN
@@ -159,8 +170,12 @@ export class MarketService implements OnModuleInit {
       } catch (err) {
         const message = (err as Error).message;
         if (await this.reconcileWithChain(m)) return;
-        this.logger.warn(`Reflector-only settle failed for ${m.contractId}, falling back to cancel: ${message}`);
         this.scheduleCancelFallback(m);
+        // Until the grace period ends there is time to settle properly, and a
+        // real result beats a refund. The cancel above stays as the backstop.
+        const retryInTime = Date.now() + SETTLE_RETRY_DELAY_MS < (m.expiry + m.gracePeriodSecs) * 1000;
+        if (retryInTime) this.retryLater(this.settleTimers, m.contractId, SETTLE_RETRY_DELAY_MS, () => this.trySettle(m));
+        this.logger.warn(`Reflector-only settle failed for ${m.contractId}, ${retryInTime ? 'will retry' : 'falling back to cancel'}: ${message}`);
         return;
       }
     }
@@ -204,9 +219,13 @@ export class MarketService implements OnModuleInit {
       // Cancel is permissionless and idempotent-safe on-chain (a second
       // call after it's already Cancelled/Resolved just errors) — that case
       // is exactly what reconcileWithChain catches above. Anything else,
-      // log and leave status as-is; an admin can retry via /markets/:id/cancel.
-      this.logger.error(`cancel failed for ${m.contractId}: ${message}`);
+      // log and try again later; an admin can retry sooner via /markets/:id/cancel.
+      const failures = (this.failedCancels.get(m.contractId) ?? 0) + 1;
+      this.failedCancels.set(m.contractId, failures);
+      const delay = Math.min(CANCEL_RETRY_MIN_MS * 2 ** (failures - 1), CANCEL_RETRY_MAX_MS);
+      this.logger.error(`cancel failed for ${m.contractId}, retrying in ${delay / 1000}s: ${message}`);
       this.persist(m, { status: 'pending', lastError: message });
+      this.retryLater(this.cancelTimers, m.contractId, delay, () => this.tryCancel(m));
     }
   }
 
@@ -366,6 +385,8 @@ export class MarketService implements OnModuleInit {
     // persist() touching an already-terminal market — so MarketFactoryService
     // (listening for this to roll a successor) doesn't attempt one twice.
     if (!wasTerminal && this.isTerminal(updated.status)) {
+      this.clearTimers(m.contractId);
+      this.failedCancels.delete(m.contractId);
       this.events.emit('finalized', updated);
     }
   }
