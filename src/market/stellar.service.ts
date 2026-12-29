@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Contract, Keypair, rpc } from '@stellar/stellar-sdk';
+import { Account, Contract, Keypair, rpc, scValToNative, TransactionBuilder, xdr } from '@stellar/stellar-sdk';
 import { contract as StellarContract } from '@stellar/stellar-sdk';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -909,6 +909,30 @@ export class StellarService {
       );
       return { contractId, initTxHash: '' };
     }
+  }
+
+  /** Reflector's latest price for display, in dollars, with when it was observed (unix seconds). */
+  async getReflectorPrice(reflectorContract: string, asset: string): Promise<{ usd: string; at: number }> {
+    const read = async (method: string, ...args: xdr.ScVal[]): Promise<unknown> => {
+      // Simulation only, so the source account and its sequence number don't matter.
+      const tx = new TransactionBuilder(new Account(this.keypair.publicKey(), '0'), {
+        fee: '100',
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(new Contract(reflectorContract).call(method, ...args))
+        .setTimeout(60)
+        .build();
+      const sim = await this.withRpcRetry(method, reflectorContract, () => this.server.simulateTransaction(tx));
+      if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) throw new Error(`Reflector ${method} failed`);
+      return scValToNative(sim.result.retval);
+    };
+    const [data, decimals] = await Promise.all([
+      read('lastprice', xdr.ScVal.scvVec([xdr.ScVal.scvSymbol('Other'), xdr.ScVal.scvSymbol(asset)])),
+      read('decimals'),
+    ]);
+    if (!data) throw new Error(`Reflector returned no price for asset ${asset}`);
+    const { price, timestamp } = data as { price: bigint; timestamp: bigint };
+    return { usd: (Number(price) / 10 ** Number(decimals)).toFixed(4), at: Number(timestamp) };
   }
 
   /**
