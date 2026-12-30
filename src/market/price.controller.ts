@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { StellarService } from './stellar.service';
 
 const SPOT_CACHE_MS = 30_000;
+/** Failures are remembered too, briefly, so a feed that is down isn't asked again by every visitor. */
+const SPOT_FAILURE_CACHE_MS = 10_000;
 
 /**
  * Powers the frontend's live ticker via Pyth's Hermes HTTP endpoint —
@@ -19,7 +21,7 @@ const SPOT_CACHE_MS = 30_000;
  */
 @Controller('prices')
 export class PriceController {
-  private spotCache?: { at: number; price: Promise<{ usd: string; at: number }> };
+  private spotCache?: { until: number; price: Promise<{ usd: string; at: number }> };
 
   constructor(
     private readonly config: ConfigService,
@@ -31,12 +33,12 @@ export class PriceController {
   async spot() {
     const reflector = this.config.get<string>('reflectorContract');
     if (!reflector) throw new ServiceUnavailableException('No price feed is configured.');
-    if (!this.spotCache || Date.now() - this.spotCache.at > SPOT_CACHE_MS) {
+    if (!this.spotCache || Date.now() > this.spotCache.until) {
       const price = this.stellar.getReflectorPrice(reflector, this.config.get<string>('reflectorAsset')!);
-      const entry = { at: Date.now(), price };
+      const entry = { until: Date.now() + SPOT_CACHE_MS, price };
       this.spotCache = entry;
       price.catch(() => {
-        if (this.spotCache === entry) this.spotCache = undefined;
+        entry.until = Date.now() + SPOT_FAILURE_CACHE_MS;
       });
     }
     return this.spotCache.price.catch(() => {

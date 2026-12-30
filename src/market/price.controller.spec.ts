@@ -11,10 +11,17 @@ describe('GET /prices/spot', () => {
     expect(getReflectorPrice).toHaveBeenCalledTimes(1);
   });
 
-  it('answers 503 when the feed is down, and tries again next time', async () => {
-    const getReflectorPrice = jest.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ usd: '0.1', at: 1 });
-    const controller = new PriceController(config, { getReflectorPrice } as any);
-    await expect(controller.spot()).rejects.toMatchObject({ status: 503 });
-    await expect(controller.spot()).resolves.toMatchObject({ usd: '0.1' });
+  it('answers 503 when the feed is down, without asking it again for every visitor', async () => {
+    jest.useFakeTimers();
+    try {
+      const getReflectorPrice = jest.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ usd: '0.1', at: 1 });
+      const controller = new PriceController(config, { getReflectorPrice } as any);
+      for (let i = 0; i < 50; i++) await expect(controller.spot()).rejects.toMatchObject({ status: 503 });
+      expect(getReflectorPrice).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(11_000);
+      await expect(controller.spot()).resolves.toMatchObject({ usd: '0.1' });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

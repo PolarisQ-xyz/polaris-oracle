@@ -932,7 +932,10 @@ export class StellarService {
     ]);
     if (!data) throw new Error(`Reflector returned no price for asset ${asset}`);
     const { price, timestamp } = data as { price: bigint; timestamp: bigint };
-    return { usd: (Number(price) / 10 ** Number(decimals)).toFixed(4), at: Number(timestamp) };
+    // Every digit: a rounded price can sit on the other side of the line that decides a market.
+    const digits = price.toString().padStart(Number(decimals) + 1, '0');
+    const cut = digits.length - Number(decimals);
+    return { usd: `${digits.slice(0, cut)}.${digits.slice(cut)}`, at: Number(timestamp) };
   }
 
   /**
