@@ -30,6 +30,8 @@ const SETTLE_RETRY_DELAY_MS = 75_000;
 /** Between attempts to cancel, doubling up to the maximum. Never gives up: until a market is final, everyone's money in it is stuck. */
 const CANCEL_RETRY_MIN_MS = 60_000;
 const CANCEL_RETRY_MAX_MS = 600_000;
+/** The longest `setTimeout` can wait. Anything above fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * Confirmed live, twice, this session: a timer scheduled to fire exactly at
  * `expiry`/`grace_period_secs` (computed from this process's wall clock)
@@ -118,12 +120,13 @@ export class MarketService implements OnModuleInit {
     this.clearTimers(m.contractId);
 
     if (now < expiryMs) {
-      const timer = setTimeout(() => void this.trySettle(m), expiryMs - now + LEDGER_LAG_BUFFER_MS);
+      const wait = expiryMs - now + LEDGER_LAG_BUFFER_MS;
+      const timer = wait > MAX_TIMER_MS ? setTimeout(() => this.arm(m), MAX_TIMER_MS) : setTimeout(() => void this.trySettle(m), wait);
       this.settleTimers.set(m.contractId, timer);
     } else if (now < graceEndMs) {
       void this.trySettle(m);
     } else {
-      void this.tryCancel(m);
+      void this.finishLate(m);
     }
   }
 
@@ -132,7 +135,8 @@ export class MarketService implements OnModuleInit {
     const delay = Math.max(0, graceEndMs + LEDGER_LAG_BUFFER_MS - Date.now());
     const existing = this.cancelTimers.get(m.contractId);
     if (existing) clearTimeout(existing);
-    const timer = setTimeout(() => void this.tryCancel(m), delay);
+    const timer =
+      delay > MAX_TIMER_MS ? setTimeout(() => this.scheduleCancelFallback(m), MAX_TIMER_MS) : setTimeout(() => void this.finishLate(m), delay);
     this.cancelTimers.set(m.contractId, timer);
     this.logger.log(`scheduled cancel fallback for ${m.contractId} in ${Math.round(delay / 1000)}s`);
   }
@@ -205,6 +209,27 @@ export class MarketService implements OnModuleInit {
     }
   }
 
+  /**
+   * After the grace period. The contract still accepts a real result then, so
+   * an outage of ours that outlasted it shouldn't cost winners half their
+   * payout: try once to settle before cancelling. Not with Lazer configured,
+   * where getting here can mean the oracles disagreed and a cancel is the point.
+   */
+  private async finishLate(m: WatchedMarket): Promise<void> {
+    if (this.isTerminal((this.repo.getById(m.contractId) ?? m).status)) return;
+    if (!this.oracle.isAvailable) {
+      try {
+        const txHash = await this.stellar.settleViaReflector(m.contractId);
+        this.persist(m, { status: 'settled', settleTxHash: txHash, lastError: undefined });
+        this.logger.log(`settled ${m.contractId} after its grace period in tx ${txHash}`);
+        return;
+      } catch (err) {
+        this.logger.warn(`late settle failed for ${m.contractId}, cancelling: ${(err as Error).message}`);
+      }
+    }
+    await this.tryCancel(m);
+  }
+
   private async tryCancel(m: WatchedMarket): Promise<void> {
     const current = this.repo.getById(m.contractId) ?? m;
     if (this.isTerminal(current.status)) return;
@@ -225,7 +250,7 @@ export class MarketService implements OnModuleInit {
       const delay = Math.min(CANCEL_RETRY_MIN_MS * 2 ** (failures - 1), CANCEL_RETRY_MAX_MS);
       this.logger.error(`cancel failed for ${m.contractId}, retrying in ${delay / 1000}s: ${message}`);
       this.persist(m, { status: 'pending', lastError: message });
-      this.retryLater(this.cancelTimers, m.contractId, delay, () => this.tryCancel(m));
+      this.retryLater(this.cancelTimers, m.contractId, delay, () => this.finishLate(m));
     }
   }
 
@@ -377,7 +402,7 @@ export class MarketService implements OnModuleInit {
   }
 
   private persist(m: WatchedMarket, patch: Partial<WatchedMarket>): void {
-    const wasTerminal = this.isTerminal(m.status);
+    const wasTerminal = this.isTerminal((this.repo.getById(m.contractId) ?? m).status);
     const updated: WatchedMarket = { ...m, ...patch, updatedAt: Date.now() };
     this.repo.upsert(updated);
     Object.assign(m, updated);

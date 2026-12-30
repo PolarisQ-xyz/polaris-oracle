@@ -338,6 +338,30 @@ describe('MarketService — settlement orchestration', () => {
       expect(finalized).toHaveBeenCalledTimes(1);
     });
 
+    it('still settles, not with a refund, if the outage outlasts the grace period', async () => {
+      const cancel = jest.fn(down);
+      const settleViaReflector = jest.fn(down);
+      const { svc, finalized } = make({ cancel, settleViaReflector, getMarketState: jest.fn(down) }, { gracePeriodSecs: 600 });
+      await jest.advanceTimersByTimeAsync(3600_000);
+      const cancels = cancel.mock.calls.length;
+      settleViaReflector.mockImplementation(() => Promise.resolve('SETTLETX') as any);
+      cancel.mockImplementation(() => Promise.resolve('CANCELTX') as any);
+      await jest.advanceTimersByTimeAsync(3600_000);
+      expect(svc.get('CCONTRACT1')).toMatchObject({ status: 'settled', settleTxHash: 'SETTLETX' });
+      expect(cancel).toHaveBeenCalledTimes(cancels);
+      expect(finalized).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for a close further away than one timer can reach', async () => {
+      const settleViaReflector = jest.fn().mockResolvedValue('SETTLETX');
+      const days = 60;
+      make({ settleViaReflector, cancel: jest.fn() }, { expiry: Math.floor(Date.now() / 1000) + days * 86_400 });
+      await jest.advanceTimersByTimeAsync((days - 1) * 86_400_000);
+      expect(settleViaReflector).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(2 * 86_400_000);
+      expect(settleViaReflector).toHaveBeenCalledTimes(1);
+    });
+
     it('settles properly, not with a refund, if the network returns within the grace period', async () => {
       const cancel = jest.fn();
       const settleViaReflector = jest.fn(down);
