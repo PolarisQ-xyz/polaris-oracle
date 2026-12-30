@@ -20,6 +20,8 @@ primary_region = 'iad'
 # as writing login codes to the log.
 [env]
   NODE_ENV = 'production'
+  # Must match internal_port below; the code's own default is 3000.
+  PORT = '3001'
 
 [[mounts]]
   source = 'polaris_oracle_data'
