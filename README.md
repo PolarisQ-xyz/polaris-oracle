@@ -24,6 +24,8 @@ This is one of three repos that make up Polaris:
 Needs only Docker. Everything runs on Stellar **testnet** with throwaway keys and free test XLM:
 
 ```sh
+git clone -b launch/oracle https://github.com/PolarisQ-xyz/polaris-oracle.git
+cd polaris-oracle
 docker compose up --build     # then open http://localhost:3000
 ```
 
@@ -35,7 +37,7 @@ Without Docker you need Node 22+ and the [Stellar CLI](https://developers.stella
 
 ```sh
 npm ci && npm run demo        # this repo, http://localhost:3001
-npm ci && npm run dev         # polaris-frontend, in another terminal
+npm ci && npm run dev         # polaris-frontend, branch design/v2, in another terminal
 ```
 
 Things to try: pick a side and sign up with a passkey (no wallet extension, no seed
