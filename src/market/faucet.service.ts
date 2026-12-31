@@ -44,8 +44,9 @@ export class FaucetService {
     if (ok) {
       return { funded: true, alreadyExists: false };
     }
-    if (status === 400 && body.includes('createAccountAlreadyExist')) {
-      // Account already exists on testnet — Friendbot only creates new
+    if (status === 400 && /createAccountAlreadyExist|already funded/.test(body)) {
+      // Friendbot has worded this both ways. Common after a retry whose first
+      // answer was lost. Account already exists on testnet — Friendbot only creates new
       // accounts, it won't top up an existing one. Not an error from the
       // caller's point of view.
       return { funded: false, alreadyExists: true };

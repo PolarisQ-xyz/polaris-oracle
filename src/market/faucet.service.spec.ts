@@ -108,6 +108,13 @@ describe('FaucetService', () => {
       expect(svc.tryConsume('C')).toBe(false);
     });
 
+    it('counts a wallet funded by a try whose answer was lost as funded', async () => {
+      fetchMock
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockResolvedValueOnce(answer(400, '{"detail":"account already funded to starting balance"}') as any);
+      await expect(new FaucetService(makeConfig()).fund('GABC')).resolves.toEqual({ funded: false, alreadyExists: true });
+    });
+
     it('does not repeat a refusal', async () => {
       fetchMock.mockResolvedValue(answer(400, 'bad address') as any);
       await expect(new FaucetService(makeConfig()).fund('C')).rejects.toThrow('400');
