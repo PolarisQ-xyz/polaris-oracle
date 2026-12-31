@@ -1,0 +1,25 @@
+# The whole product with only Docker installed: docker compose up --build
+# Then open http://localhost:3000. See scripts/demo.mjs for what it sets up.
+services:
+  oracle:
+    build: .
+    command: node scripts/demo.mjs
+    environment:
+      ROUND_MINUTES: ${ROUND_MINUTES:-15}
+    ports: ['3001:3001']
+    volumes: ['demo:/app/.demo']
+  web:
+    build:
+      context: ${WEB_CONTEXT:-https://github.com/PolarisQ-xyz/polaris-frontend.git#design/v2}
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim
+        WORKDIR /app
+        COPY package.json package-lock.json ./
+        RUN npm ci
+        COPY . .
+        ENV NEXT_PUBLIC_ORACLE_URL=http://localhost:3001 NEXT_PUBLIC_WEBAUTHN_RP_ID=localhost
+        RUN npm run build
+        CMD ["npm", "start"]
+    ports: ['3000:3000']
+volumes:
+  demo:

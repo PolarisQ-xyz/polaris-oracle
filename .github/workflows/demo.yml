@@ -1,0 +1,28 @@
+name: Demo
+
+# Runs what the README tells a newcomer to run, against real testnet. Kept
+# apart from CI because testnet being down should not fail a code change.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'launch/**']
+    paths: [compose.yaml, scripts/demo.mjs, Dockerfile, .github/workflows/demo.yml]
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d
+      - name: A round opens, and the web app is up
+        run: |
+          for _ in $(seq 1 60); do
+            curl -fsS -m 5 localhost:3001/health | grep -E '"openMarkets":[1-9]' && open=1 && break
+            sleep 5
+          done
+          [ -n "$open" ]
+          curl -fsS -m 10 localhost:3001/markets
+          curl -fsS -m 10 localhost:3000/trade > /dev/null
+      - if: always()
+        run: docker compose logs --no-color | sed -E 's/S[A-Z2-7]{55}/[redacted]/g' | tail -80

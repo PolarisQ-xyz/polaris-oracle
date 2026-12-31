@@ -19,6 +19,52 @@ This is one of three repos that make up Polaris:
 | **polaris-oracle** (this repo) | The backend — this document |
 | [polaris-frontend](https://github.com/PolarisQ-xyz/polaris-frontend) | Next.js web app — trading UI, portfolio, embeddable widget, admin dashboard |
 
+## Try it in one command
+
+Needs only Docker. Everything runs on Stellar **testnet** with throwaway keys and free test XLM:
+
+```sh
+docker compose up --build     # then open http://localhost:3000
+```
+
+It deploys its own vault and wallet factory, opens a 15-minute round, and starts
+the web app. The first run takes a few minutes. When the round closes, the server
+settles it from the Reflector price feed and opens the next one, with nobody clicking anything.
+
+Without Docker you need Node 22+ and the [Stellar CLI](https://developers.stellar.org/docs/tools/cli):
+
+```sh
+npm ci && npm run demo        # this repo, http://localhost:3001
+npm ci && npm run dev         # polaris-frontend, in another terminal
+```
+
+Things to try: pick a side and sign up with a passkey (no wallet extension, no seed
+phrase, no fee), sell before the close, then collect if you were right.
+`ROUND_MINUTES=60` makes rounds longer. Email login codes are printed in the server log.
+
+### What is new since 14 December 2026
+
+Polaris began in August 2026. This is the work done during Stellar Hacks: Full Orbit:
+
+- **Fair rounds.** Each line is now set nearest to the current price. On 4,376 simulated
+  24-hour rounds over Stellar mainnet trades, "or more" won 79% under the old rule and 48% now.
+- **Settlement that survives outages.** Failed settlements retry, and a late round is
+  still settled rather than refunded.
+- **A vault that refills itself** from finished rounds, so new ones keep opening.
+- **Trades that can't run twice**, even if the connection drops after sending.
+- **Wallet recovery** from the passkey alone, on a browser with no saved data.
+- **Security:** cross-site protection for signed-in email users, rate limits on every
+  public write, and relaying only to contracts Polaris deployed.
+- **This demo**, `/health`, and CI that builds and starts the real image.
+
+### What is not finished
+
+- Testnet only, not audited. Do not use it with real money.
+- The live rounds settle on Reflector alone. The Pyth Lazer path is built and tested, but its feed is paid.
+- Opening odds are always even, though today's price can be up to half a cent from the
+  line. The side that starts ahead won 71% of the simulated rounds, at the vault's expense.
+- Email accounts are custodial: the server holds their key, encrypted. Passkey accounts are not.
+
 ## Live
 
 **API**: [`https://polaris-oracle-api.fly.dev`](https://polaris-oracle-api.fly.dev) — deployed on Fly.io, auto-deployed on every push to `main`.
@@ -46,6 +92,7 @@ The web app consuming this API is at
 
 ## Contents
 
+- [Try it in one command](#try-it-in-one-command)
 - [Features](#features)
 - [Tech stack](#tech-stack)
 - [Architecture](#architecture)
