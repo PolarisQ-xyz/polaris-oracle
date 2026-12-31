@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'launch/**']
   pull_request:
 
 jobs:
@@ -18,3 +18,25 @@ jobs:
       - run: npm run lint
       - run: npx tsc --noEmit
       - run: npm test
+
+  # The deploy builds this same image. Without this, a broken build or a server
+  # that can't start is first noticed on the live app.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t oracle .
+      - name: Starts and answers with the memory and port the live app has
+        run: |
+          key=$(docker run --rm oracle node -p "require('@stellar/stellar-sdk').Keypair.random().secret()")
+          port=$(sed -nE "s/^ *PORT = '([0-9]+)'.*/\1/p" fly.toml)
+          internal=$(sed -nE "s/^ *internal_port = ([0-9]+).*/\1/p" fly.toml)
+          docker run -d --name oracle --memory 512m -e NODE_ENV=production -e PORT="$port" \
+            -e ORACLE_SECRET_KEY="$key" -p 3001:"$internal" oracle
+          for _ in $(seq 1 30); do
+            curl -fsS -m 5 localhost:3001/health && curl -fsS -m 5 localhost:3001/config/public && exit 0
+            sleep 1
+          done
+          docker logs oracle
+          exit 1
