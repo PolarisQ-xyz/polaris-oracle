@@ -8,6 +8,10 @@ const BAD_SIGNATURE = 'Your signature could not be verified. Please sign in agai
 const BY_NAME: Record<string, string> = {
   MarketNotOpen: 'This market is closed.',
   TradingClosed: 'Trading on this market has ended. It will settle shortly.',
+  // The same two under their newer names; markets already deployed keep the old ones.
+  MarketSettledOrCancelled: 'This market is closed.',
+  MarketExpiredAwaitingSettlement: 'Trading on this market has ended. It will settle shortly.',
+  Paused: 'Trading in this market is paused. Your funds have not moved.',
   InvalidAmount: 'Enter an amount greater than zero.',
   InsufficientBalance: "You don't have enough shares for this.",
   SlippageExceeded: 'The price moved before your trade went through. Check the new price and try again.',
