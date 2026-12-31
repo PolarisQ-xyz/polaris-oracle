@@ -142,7 +142,7 @@ The web app consuming this API is at
 | Price feed | [`@pythnetwork/pyth-lazer-sdk`](https://www.npmjs.com/package/@pythnetwork/pyth-lazer-sdk) (WebSocket) |
 | Persistence | `better-sqlite3`, WAL journal mode |
 | Auth | WebAuthn passkey relay (custom) + JWT session cookies for email login |
-| Testing | Jest, 121 unit tests |
+| Testing | Jest unit tests, plus a live testnet run of the whole product (`demo.yml`) |
 | Deployment | Docker on [Fly.io](https://fly.io), GitHub Actions CI/CD |
 
 ## Architecture
@@ -296,7 +296,7 @@ redeploys automatically on every push to `main`, using a scoped deploy
 token stored as a repository secret.
 
 ```sh
-flyctl deploy -a polaris-oracle
+flyctl deploy -a polaris-oracle-api
 ```
 
 ## Design notes
@@ -343,7 +343,7 @@ until now, `POST /markets/create` needed a human to pick a strike price,
 fund `initial_liquidity` from their own balance, and click a button. The
 factory sweeps a configured feed catalog (`FEED_CATALOG` — see
 `.env.example`) on an interval (`MARKET_FACTORY_INTERVAL_SECS`, default
-6h) and, for each feed with no open/pending tracked market: reads the
+5 minutes) and, for each feed with no open/pending tracked market: reads the
 current price from Pyth's Hermes HTTP API, withdraws seed liquidity from
 the capital-efficiency vault, deploys the market with `treasury` set to
 the vault's own address, and registers it with `MarketService.watch()`.
@@ -457,13 +457,9 @@ contract-level design and why it's a separate entrypoint rather than an
 
 `StellarService.settleViaReflector` calls it the same way `settle` calls
 the Lazer path — same `contract.Client`, same `withRpcRetry` wrapping. The
-one real difference in `trySettle`: this attempt has no retry loop of its
-own (unlike the Lazer path's `SETTLE_RETRY_ATTEMPTS`), since Reflector's
-own staleness window is already generous relative to a market's grace
-period — a failure here goes straight to `reconcileWithChain` (in case it
-actually succeeded on-chain despite a reporting hiccup) and then the
-`cancel()` liveness backstop, the same honest fallback chain every other
-settle failure in this codebase already uses.
+Lazer path makes a fixed number of tries (`SETTLE_RETRY_ATTEMPTS`); this one
+keeps retrying until the market's grace period runs out. If every try fails,
+`reconcileWithChain` checks whether one landed on-chain anyway, and the `cancel()` liveness backstop refunds both sides.
 
 **Only reaches markets deployed from the current wasm.** A classic market
 created before this shipped has no `settle_via_reflector` function on its
