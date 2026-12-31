@@ -5,7 +5,7 @@ import { contract as StellarContract } from '@stellar/stellar-sdk';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { marketSpec, perpetualSpec, factorySpec, vaultSpec, mockRedstoneSpec } from './contracts';
-import { hermesPriceToCents } from './pyth-price';
+import { priceToStrikeCents } from './pyth-price';
 import { createRpcServer } from './rpc-server';
 import { sendingServer, TransactionRejectedError } from './sending-server';
 import { withSourceAccount } from './source-account-lock';
@@ -957,7 +957,7 @@ export class StellarService {
    * `--asset`/JSON argument encoding is already proven correct against
    * this exact contract elsewhere in this codebase).
    */
-  async getReflectorPriceCents(reflectorContract: string, asset: string): Promise<bigint> {
+  async getReflectorStrikeCents(reflectorContract: string, asset: string): Promise<bigint> {
     const network = this.config.get<string>('stellarNetwork')!;
     const baseArgs = [
       'contract',
@@ -981,9 +981,9 @@ export class StellarService {
     const priceData = JSON.parse(priceRes.stdout.trim()) as { price: string; timestamp: number } | null;
     if (!priceData) throw new Error(`Reflector returned no price for asset ${asset}`);
     const decimals = Number(decimalsRes.stdout.trim());
-    // Same {price, expo} shape hermesPriceToCents already converts —
+    // Same {price, expo} shape Hermes uses —
     // Reflector's price is priceData.price * 10^-decimals, i.e. expo = -decimals.
-    return hermesPriceToCents(priceData.price, -decimals);
+    return priceToStrikeCents(priceData.price, -decimals);
   }
 
   /**

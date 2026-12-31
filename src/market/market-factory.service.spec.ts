@@ -135,7 +135,7 @@ describe('MarketFactoryService — run()', () => {
       deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
     };
     const config = makeConfig();
-    mockHermesFetch({ price: '10000000', expo: -8 }); // 0.10 USD -> 10 cents
+    mockHermesFetch({ price: '10000000', expo: -8 }); // 10.0 cents -> line at 10.5
 
     const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
@@ -143,7 +143,7 @@ describe('MarketFactoryService — run()', () => {
     expect(stellar.vaultWithdraw).toHaveBeenCalledWith('CVAULT', 1_000_000_000n, expect.any(Function));
     expect(stellar.deployMarket).toHaveBeenCalledWith(
       expect.objectContaining({
-        strikePriceCents: 10n,
+        strikePriceCents: 11n,
         feedId: 100,
         treasury: 'CVAULT',
         collateralAsset: 'CNATIVE',
@@ -153,9 +153,9 @@ describe('MarketFactoryService — run()', () => {
       expect.any(Function),
     );
     expect(markets.watch).toHaveBeenCalledWith(
-      expect.objectContaining({ contractId: 'CNEWMARKET', feedId: 100, strikePriceCents: '10' }),
+      expect.objectContaining({ contractId: 'CNEWMARKET', feedId: 100, strikePriceCents: '11' }),
     );
-    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '10' }]);
+    expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '11' }]);
     expect(result.failed).toEqual([]);
   });
 
@@ -163,7 +163,7 @@ describe('MarketFactoryService — run()', () => {
     // Regression for a real bug found live: Pyth's public Hermes endpoint
     // started rejecting every price request with a bare 401 (confirmed
     // global, not feed-specific), which would otherwise have silently
-    // blocked market creation forever — see StellarService.getReflectorPriceCents's
+    // blocked market creation forever — see StellarService.getReflectorStrikeCents's
     // doc comment. Strike price is an estimate the factory picks, not
     // something settlement correctness depends on, so falling back to the
     // already-trusted Reflector dependency is safe.
@@ -172,7 +172,7 @@ describe('MarketFactoryService — run()', () => {
     const stellar = {
       vaultWithdraw: jest.fn().mockResolvedValue('WITHDRAWTX'),
       deployMarket: jest.fn().mockResolvedValue({ contractId: 'CNEWMARKET', initTxHash: 'INITTX' }),
-      getReflectorPriceCents: jest.fn().mockResolvedValue(19n),
+      getReflectorStrikeCents: jest.fn().mockResolvedValue(19n),
     };
     const config = makeConfig();
     mockHermesFetch('error');
@@ -180,7 +180,7 @@ describe('MarketFactoryService — run()', () => {
     const svc = makeFactory(repo, markets, stellar, config, new MarketEvents(), makeActivity());
     const result = await svc.run();
 
-    expect(stellar.getReflectorPriceCents).toHaveBeenCalledWith('CREFLECTOR', 'XLM');
+    expect(stellar.getReflectorStrikeCents).toHaveBeenCalledWith('CREFLECTOR', 'XLM');
     expect(stellar.deployMarket).toHaveBeenCalledWith(expect.objectContaining({ strikePriceCents: 19n }), expect.any(Function));
     expect(result.created).toEqual([{ symbol: 'XLM/USD', contractId: 'CNEWMARKET', strikePriceCents: '19' }]);
     expect(result.failed).toEqual([]);
@@ -219,7 +219,7 @@ describe('MarketFactoryService — run()', () => {
         deployCall++;
         return { contractId: deployCall === 1 ? 'CXLM' : 'CBTC', initTxHash: 'INITTX' };
       }),
-      getReflectorPriceCents: jest.fn().mockResolvedValue(19n),
+      getReflectorStrikeCents: jest.fn().mockResolvedValue(19n),
     };
     const config = makeConfig({ feedCatalog: [XLM_ENTRY, BTC_ENTRY] });
 
@@ -240,7 +240,7 @@ describe('MarketFactoryService — run()', () => {
     expect(result.created).toEqual(
       expect.arrayContaining([
         { symbol: 'XLM/USD', contractId: 'CXLM', strikePriceCents: '19' },
-        { symbol: 'BTC/USD', contractId: 'CBTC', strikePriceCents: '5000000' },
+        { symbol: 'BTC/USD', contractId: 'CBTC', strikePriceCents: '5000001' },
       ]),
     );
   });
@@ -430,7 +430,7 @@ describe('MarketFactoryService — a failed deploy never costs the vault twice',
     const { svc } = setup(stellar);
     await svc.run();
     expect(stellar.deployMarket.mock.calls[0][0]).toMatchObject({
-      strikePriceCents: 20n,
+      strikePriceCents: 21n,
       expiry: BigInt(Math.floor((start + 600_000) / 1000) + 86_400),
     });
   });

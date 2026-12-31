@@ -6,7 +6,7 @@ import { MarketEvents } from './market-events';
 import { StellarService } from './stellar.service';
 import { VaultService } from './vault.service';
 import { AdminActivityRepository } from './admin-activity.repository';
-import { fetchHermesPriceCents } from './pyth-price';
+import { fetchHermesPriceCents, priceToStrikeCents } from './pyth-price';
 import type { WatchedMarket } from './market.types';
 
 export interface FeedCatalogEntry {
@@ -279,7 +279,7 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
    * A real bug found live: Pyth's public `hermes.pyth.network` started
    * rejecting every price request with a bare 401 (confirmed global, not
    * feed- or endpoint-specific, and not specific to this deployment's
-   * network egress — see `StellarService.getReflectorPriceCents`'s doc
+   * network egress — see `StellarService.getReflectorStrikeCents`'s doc
    * comment). Since Hermes is only ever used here to *pick* a fresh
    * market's strike price (an estimate, not something settlement
    * correctness depends on — settlement verifies a signed Lazer payload
@@ -295,12 +295,12 @@ export class MarketFactoryService implements OnModuleInit, OnModuleDestroy {
   private async fetchStrikePriceCents(entry: FeedCatalogEntry, reflectorContract: string): Promise<bigint> {
     const hermesUrl = this.config.get<string>('pythHermesUrl')!;
     try {
-      return await fetchHermesPriceCents(hermesUrl, entry.hermesFeedId);
+      return await fetchHermesPriceCents(hermesUrl, entry.hermesFeedId, priceToStrikeCents);
     } catch (err) {
       this.logger.warn(
         `Hermes price lookup failed for ${entry.symbol}, falling back to Reflector: ${(err as Error).message}`,
       );
-      return this.stellar.getReflectorPriceCents(reflectorContract, this.config.get<string>('reflectorAsset')!);
+      return this.stellar.getReflectorStrikeCents(reflectorContract, this.config.get<string>('reflectorAsset')!);
     }
   }
 }

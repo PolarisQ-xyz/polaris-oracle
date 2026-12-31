@@ -1,4 +1,4 @@
-import { hermesPriceToCents, fetchHermesPriceCents } from './pyth-price';
+import { hermesPriceToCents, fetchHermesPriceCents, priceToStrikeCents } from './pyth-price';
 
 describe('hermesPriceToCents', () => {
   it('scales a typical negative-exponent price into whole cents', () => {
@@ -67,5 +67,31 @@ describe('fetchHermesPriceCents', () => {
     await fetchHermesPriceCents('https://hermes.example', '0xfeed');
 
     expect(capturedSignal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('priceToStrikeCents', () => {
+  /** The contract rounds the closing price to the cent, halves up, so a strike is won from half a cent under it. */
+  const line = (strike: bigint) => Number(strike) - 0.5;
+
+  it('puts the line on the nearest side of the price, not always below it', () => {
+    expect(line(priceToStrikeCents('1094', -4))).toBe(10.5);
+    expect(line(priceToStrikeCents('1032', -4))).toBe(10.5);
+    expect(line(priceToStrikeCents('1199', -4))).toBe(11.5);
+  });
+
+  it('is never more than half a cent away, and favours neither side', () => {
+    let gap = 0;
+    for (let price = 80_000; price < 120_000; price++) {
+      const d = price / 10_000 - line(priceToStrikeCents(String(price), -6));
+      expect(Math.abs(d)).toBeLessThanOrEqual(0.5);
+      gap += d;
+    }
+    expect(Math.abs(gap / 40_000)).toBeLessThan(0.001);
+  });
+
+  it('works for whole-dollar feeds and never returns a zero strike', () => {
+    expect(priceToStrikeCents('5', 0)).toBe(501n);
+    expect(priceToStrikeCents('1', -6)).toBe(1n);
   });
 });

@@ -14,7 +14,7 @@
 // SETTLE_TIMEOUT_MS's 30s budget while tolerating that one-time cost.
 const HERMES_FETCH_TIMEOUT_MS = 8_000;
 
-/** `price * 10^expo` is the USD value; `* 100` more for cents means `price * 10^(expo+2)`. Rounds to the nearest cent rather than truncating — a floor-biased result would skew every fresh coin-flip market's strike toward one side by a systematic, silent amount, and would bias a settlement cross-check the same way. Same shape for both Hermes' and Pyth Lazer's parsed `{price, exponent}` pairs. */
+/** `price * 10^expo` is the USD value; `* 100` more for cents means `price * 10^(expo+2)`. Rounds to the nearest cent rather than truncating — a floor would bias the settlement cross-check. For picking a strike see `priceToStrikeCents`. Same shape for both Hermes' and Pyth Lazer's parsed `{price, exponent}` pairs. */
 export function hermesPriceToCents(price: string, expo: number): bigint {
   const priceStroops = BigInt(price);
   const scaledExpo = expo + 2;
@@ -23,6 +23,21 @@ export function hermesPriceToCents(price: string, expo: number): bigint {
   }
   const divisor = 10n ** BigInt(-scaledExpo);
   return (priceStroops + divisor / 2n) / divisor;
+}
+
+/**
+ * The strike for a fresh market: the one whose line is nearest to the price.
+ *
+ * The contract compares prices rounded to the cent, so strike N is won from
+ * N - 0.5 cents. Using the rounded price as the strike therefore put the line
+ * 0 to 1 cent *below* the price every time, and "or more" won 20 of the first
+ * 29 rounds from an even start. The next whole cent up puts the line at most
+ * half a cent away, on either side.
+ */
+export function priceToStrikeCents(price: string, expo: number): bigint {
+  const scaledExpo = expo + 2;
+  const cents = scaledExpo >= 0 ? BigInt(price) * 10n ** BigInt(scaledExpo) : BigInt(price) / 10n ** BigInt(-scaledExpo);
+  return cents + 1n;
 }
 
 /**
@@ -47,7 +62,11 @@ export function hermesPriceToCents(price: string, expo: number): bigint {
  * never happens. This turns that into an ordinary caught failure instead,
  * well inside `SETTLE_TIMEOUT_MS`'s 30s budget.
  */
-export async function fetchHermesPriceCents(hermesUrl: string, hermesFeedId: string): Promise<bigint> {
+export async function fetchHermesPriceCents(
+  hermesUrl: string,
+  hermesFeedId: string,
+  toCents: (price: string, expo: number) => bigint = hermesPriceToCents,
+): Promise<bigint> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HERMES_FETCH_TIMEOUT_MS);
   timer.unref?.();
@@ -63,7 +82,7 @@ export async function fetchHermesPriceCents(hermesUrl: string, hermesFeedId: str
     if (!parsed || parsed.price === undefined || parsed.expo === undefined) {
       throw new Error(`Hermes returned no parsed price for feed ${hermesFeedId}`);
     }
-    return hermesPriceToCents(parsed.price, parsed.expo);
+    return toCents(parsed.price, parsed.expo);
   } finally {
     clearTimeout(timer);
   }
