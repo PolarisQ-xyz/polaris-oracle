@@ -318,13 +318,17 @@ export class StellarService {
    * `deployerKeypair` instead, mirroring `deployMarket`'s own admin-identity
    * split.
    *
+   * `signer: null` is for reads. Without an account the SDK skips fetching
+   * its sequence number, which a simulation doesn't use: one network call
+   * instead of two, so half the chances to fail when the RPC is struggling.
+   *
    * The cast is the one necessary "trust the SDK/spec" assertion this file
    * needs — `contract.Client`'s plain constructor (built from a pre-parsed
    * `Spec`, not the async `fromWasm<T>`/`fromWasmHash<T>` factories) has no
    * typed variant, so this is where that gap gets bridged, once, instead of
    * at every call site.
    */
-  private buildClient<T>(spec: StellarContract.Spec, contractId: string, signer: Keypair = this.keypair) {
+  private buildClient<T>(spec: StellarContract.Spec, contractId: string, signer: Keypair | null = this.keypair) {
     // Not in the SDK's type for client options, but it passes them all on to each call.
     const callDefaults: StellarContract.MethodOptions = { fee: String(this.maxInclusionFee) };
     return new StellarContract.Client(spec, {
@@ -332,39 +336,38 @@ export class StellarService {
       networkPassphrase: this.networkPassphrase,
       rpcUrl: this.rpcUrl,
       allowHttp: this.rpcUrl.startsWith('http://'),
-      publicKey: signer.publicKey(),
-      signTransaction: signer as unknown as StellarContract.ClientOptions['signTransaction'],
+      publicKey: signer?.publicKey(),
+      signTransaction: (signer ?? undefined) as unknown as StellarContract.ClientOptions['signTransaction'],
       server: sendingServer(this.server),
       ...callDefaults,
     }) as unknown as StellarContract.Client & T;
   }
 
-  private marketClient(contractId: string) {
-    return this.buildClient<MarketContractMethods>(marketSpec, contractId);
+  private marketClient(contractId: string, signer?: null) {
+    return this.buildClient<MarketContractMethods>(marketSpec, contractId, signer);
   }
 
-  private perpetualClient(contractId: string) {
-    return this.buildClient<PerpetualContractMethods>(perpetualSpec, contractId);
+  private perpetualClient(contractId: string, signer?: null) {
+    return this.buildClient<PerpetualContractMethods>(perpetualSpec, contractId, signer);
   }
 
   private mockRedstoneClient(contractId: string) {
     return this.buildClient<MockRedstoneContractMethods>(mockRedstoneSpec, contractId);
   }
 
-  private factoryClient(contractId: string) {
-    return this.buildClient<FactoryContractMethods>(factorySpec, contractId);
+  private factoryClient(contractId: string, signer?: null) {
+    return this.buildClient<FactoryContractMethods>(factorySpec, contractId, signer);
   }
 
-  private vaultClient(contractId: string) {
-    return this.buildClient<VaultContractMethods>(vaultSpec, contractId);
+  private vaultClient(contractId: string, signer?: null) {
+    return this.buildClient<VaultContractMethods>(vaultSpec, contractId, signer);
   }
 
   /**
    * Every `contract.Client` method does an account-fetch + simulate step
    * before anything is signed or sent — confirmed live on testnet that this
-   * step alone can fail transiently (`Account not found: G...` for an
-   * account that demonstrably exists and was used seconds before and
-   * after), the same class of RPC flakiness `execStellarCli` already
+   * step alone can fail transiently (the SDK reports any failed account
+   * fetch, a timeout included, as `Account not found: G...`), the same class of RPC flakiness `execStellarCli` already
    * retries past for the CLI path, just never covered here. Safe to retry
    * unconditionally, unlike the CLI path's permanent/transient
    * classification: nothing has been submitted yet at this point, so a
@@ -442,19 +445,19 @@ export class StellarService {
   // ---------- reads (simulated, no fee, no signature) ----------
 
   async getMarketState(contractId: string): Promise<OnChainMarket> {
-    const client = this.marketClient(contractId);
+    const client = this.marketClient(contractId, null);
     const tx = await this.withRpcRetry('get_market', contractId, () => client.get_market());
     return normalizeMarket(tx.result.unwrap());
   }
 
   async getPosition(contractId: string, address: string): Promise<[bigint, bigint]> {
-    const client = this.marketClient(contractId);
+    const client = this.marketClient(contractId, null);
     const tx = await this.withRpcRetry('get_position', contractId, () => client.get_position({ addr: address }));
     return tx.result;
   }
 
   async getPrice(contractId: string): Promise<{ yesBps: number; noBps: number }> {
-    const client = this.marketClient(contractId);
+    const client = this.marketClient(contractId, null);
     const tx = await this.withRpcRetry('get_price', contractId, () => client.get_price());
     const [yesBps, noBps] = tx.result.unwrap();
     return { yesBps, noBps };
@@ -462,7 +465,7 @@ export class StellarService {
 
   /** Current effective swap fee (bps) per the market's volume-scaled fee curve — see `get_fee` in the contract. */
   async getFee(contractId: string): Promise<number> {
-    const client = this.marketClient(contractId);
+    const client = this.marketClient(contractId, null);
     const tx = await this.withRpcRetry('get_fee', contractId, () => client.get_fee());
     return tx.result.unwrap();
   }
@@ -470,26 +473,26 @@ export class StellarService {
   // ---------- perpetual reads (simulated, no fee, no signature) ----------
 
   async getPerpetualState(contractId: string): Promise<OnChainPerpetual> {
-    const client = this.perpetualClient(contractId);
+    const client = this.perpetualClient(contractId, null);
     const tx = await this.withRpcRetry('get_market', contractId, () => client.get_market());
     return normalizePerpetual(tx.result.unwrap());
   }
 
   async getPerpetualPosition(contractId: string, address: string): Promise<[bigint, bigint]> {
-    const client = this.perpetualClient(contractId);
+    const client = this.perpetualClient(contractId, null);
     const tx = await this.withRpcRetry('get_position', contractId, () => client.get_position({ addr: address }));
     return tx.result;
   }
 
   async getPerpetualPrice(contractId: string): Promise<{ yesBps: number; noBps: number }> {
-    const client = this.perpetualClient(contractId);
+    const client = this.perpetualClient(contractId, null);
     const tx = await this.withRpcRetry('get_price', contractId, () => client.get_price());
     const [yesBps, noBps] = tx.result.unwrap();
     return { yesBps, noBps };
   }
 
   async getPerpetualFee(contractId: string): Promise<number> {
-    const client = this.perpetualClient(contractId);
+    const client = this.perpetualClient(contractId, null);
     const tx = await this.withRpcRetry('get_fee', contractId, () => client.get_fee());
     return tx.result.unwrap();
   }
@@ -644,7 +647,7 @@ export class StellarService {
    * rather than a reimplementation of it.
    */
   async resolveWallet(factoryContractId: string, publicKey: Buffer): Promise<string> {
-    const client = this.factoryClient(factoryContractId);
+    const client = this.factoryClient(factoryContractId, null);
     const tx = await this.withRpcRetry('resolve', factoryContractId, () => client.resolve({ public_key: publicKey }));
     return tx.result;
   }
@@ -659,14 +662,14 @@ export class StellarService {
 
   /** Available capital, in stroops — checked before `MarketFactoryService` withdraws to seed a new market, so an underfunded vault fails loudly instead of a partial/confusing on-chain error. */
   async vaultBalance(vaultContractId: string): Promise<bigint> {
-    const client = this.vaultClient(vaultContractId);
+    const client = this.vaultClient(vaultContractId, null);
     const tx = await this.withRpcRetry('get_balance', vaultContractId, () => client.get_balance());
     return tx.result.unwrap();
   }
 
   /** Lifetime deposits, in stroops — always `>= vaultBalance` (this v1 vault has no LP-share accounting yet, see the contract's own doc comment). Powers the admin dashboard's Treasury view. */
   async vaultTotalDeposited(vaultContractId: string): Promise<bigint> {
-    const client = this.vaultClient(vaultContractId);
+    const client = this.vaultClient(vaultContractId, null);
     const tx = await this.withRpcRetry('get_total_deposited', vaultContractId, () => client.get_total_deposited());
     return tx.result.unwrap();
   }
@@ -692,7 +695,6 @@ export class StellarService {
         networkPassphrase: this.networkPassphrase,
         rpcUrl: this.rpcUrl,
         allowHttp: this.rpcUrl.startsWith('http://'),
-        publicKey: this.keypair.publicKey(),
         server: this.server,
       }),
     );
@@ -705,8 +707,8 @@ export class StellarService {
    * A wallet's spendable collateral balance, in stroops — what the
    * frontend shows next to a signed-in wallet's address, and what
    * `email-auth.service.ts`'s best-effort faucet funding is trying to make
-   * nonzero on first login. Read-only SEP-41 `balance(id)`; no signer
-   * needed, `oraclePublicKey` is only the simulation's source account.
+   * nonzero on first login. Read-only SEP-41 `balance(id)`, so no
+   * account is involved (see `buildClient`).
    */
   async tokenBalance(tokenContractId: string, holderAddress: string): Promise<bigint> {
     const client = await this.tokenClient(tokenContractId);
@@ -776,7 +778,7 @@ export class StellarService {
 
   /** Whether `initialize` ever succeeded on a deployed market. Throws if the chain can't be read, so "can't tell" is never mistaken for "no". */
   async isMarketInitialized(contractId: string): Promise<boolean> {
-    const client = this.marketClient(contractId);
+    const client = this.marketClient(contractId, null);
     const tx = await this.withRpcRetry('get_market', contractId, () => client.get_market());
     return tx.result.isOk();
   }

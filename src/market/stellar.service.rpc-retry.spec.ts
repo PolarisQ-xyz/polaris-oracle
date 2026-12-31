@@ -20,6 +20,7 @@ describe('StellarService RPC retry', () => {
           oracleSecretKey: secret,
           stellarNetworkPassphrase: 'Test SDF Network ; September 2015',
           stellarRpcUrl: 'https://soroban-testnet.stellar.org',
+          maxInclusionFeeStroops: 1000,
         })[key],
     } as unknown as ConfigService;
     return new StellarService(config);
@@ -40,6 +41,23 @@ describe('StellarService RPC retry', () => {
 
     expect(calls).toBe(3);
     expect(market.status).toBe('Open');
+  });
+
+  it('reads without fetching an account, and only writes need one', async () => {
+    const service = makeService();
+    (service as any).withRpcRetry = (_label: string, _id: string, fn: () => unknown) => fn(); // no waiting between tries
+    const server = (service as any).server;
+    const getAccount = jest.spyOn(server, 'getAccount').mockRejectedValue(new Error('Account not found: GTEST'));
+    const simulate = jest.spyOn(server, 'simulateTransaction').mockRejectedValue(new Error('simulated'));
+    const market = 'CAV7CR62HKZ7RY5UEDZ2UOUHT3PSWIE3OPKZ5RFSIQHNDCU4KBXHIEYT';
+
+    await expect(service.getMarketState(market)).rejects.toThrow('simulated');
+    await expect(service.getPosition(market, market)).rejects.toThrow('simulated');
+    expect(getAccount).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalled();
+
+    await expect(service.settleViaReflector(market)).rejects.toThrow('Account not found');
+    expect(getAccount).toHaveBeenCalled();
   });
 
   it('gives up after exhausting attempts and throws the last error', async () => {
