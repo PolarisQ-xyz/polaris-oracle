@@ -18,6 +18,7 @@ services:
         RUN npm ci
         COPY . .
         ENV NEXT_PUBLIC_ORACLE_URL=http://localhost:3001 NEXT_PUBLIC_WEBAUTHN_RP_ID=localhost
+        ENV ORACLE_INTERNAL_URL=http://oracle:3001
         RUN npm run build
         CMD ["npm", "start"]
     ports: ['3000:3000']
