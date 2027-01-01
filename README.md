@@ -5,7 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 NestJS settlement automation, multi-oracle price relay, and gasless
-transaction relay for **Polaris**. This is the backend: it watches deployed
+transaction relay for **Polaris**, which teaches students how chance works by
+having them make forecasts with free test money and say how sure they are.
+This is the backend: it watches deployed
 markets, relays Pyth Lazer prices at expiry, calls `settle`/`cancel`,
 deploys new markets and perpetuals automatically, sponsors every
 passkey/email-wallet trade so users never need to hold XLM for gas, and
@@ -40,14 +42,19 @@ npm ci && npm run demo        # this repo, http://localhost:3001
 npm ci && npm run dev         # polaris-frontend, branch design/v2, in another terminal
 ```
 
-Things to try: pick a side and sign up with a passkey (no wallet extension, no seed
-phrase, no fee), sell before the close, then collect if you were right.
-`ROUND_MINUTES=60` makes rounds longer. Email login codes are printed in the server log.
+Things to try: pick a side, say how sure you are, and sign up with a passkey (no wallet
+extension, no seed phrase, no fee). After the close, "My forecasts" compares how sure you
+were with how often you were right. The lesson for teachers is at `/teach`.
+`ROUND_MINUTES=60` makes rounds longer. For a whole class on one connection, raise
+`WALLET_DEPLOY_MAX_PER_HOUR` (20 new accounts an hour by default). Email login codes are printed in the server log.
 
 ### What is new since 14 December 2026
 
 Polaris began in August 2026. This is the work done during Stellar Hacks: Full Orbit:
 
+- **Made for classrooms.** Students say how sure they are before each forecast, see what the
+  price says about the chance, and get a track record of how well they judge. Comes with a
+  45-minute lesson. It has not been tried in a classroom yet.
 - **Fair rounds.** Each line is now set nearest to the current price. On 4,376 simulated
   24-hour rounds over Stellar mainnet trades, "or more" won 79% under the old rule and 48% now.
 - **Settlement that survives outages.** Failed settlements retry, and a late round is
